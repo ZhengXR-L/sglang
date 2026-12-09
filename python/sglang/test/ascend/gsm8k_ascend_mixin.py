@@ -93,7 +93,7 @@ class GSM8KAscendMixin(ABC):
                 eval_name="gsm8k",
                 api="completion",
                 num_examples=self.num_questions,
-                num_threads=128,
+                num_threads=self.gsm8k_parallel,
                 num_shots=self.gsm8k_num_shots,
             )
             metrics = run_eval(args)
