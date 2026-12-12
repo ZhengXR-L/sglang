@@ -43,6 +43,7 @@
 | `REQUEST_TIMEOUT` | `120` | HTTP 请求超时，单位秒 | 否 |
 | `TOKEN_ID` | `100` | 用于构造 prompt 的普通 token ID | 否 |
 | `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION` | `0` | 保持为 `0`，使健康探针不消耗首轮调度 | 否 |
+| `ASCEND_USE_FIA` | `1` | 使用 Ascend FIA attention 路径。A5 的 `arch35` 若缺少默认 `flash_attention_qlens` 实现，需要开启 | 视后端而定 |
 | `ASCEND_RT_VISIBLE_DEVICES` | `0` | 由 `NPU_DEVICES` 派生 | 自动推导 |
 | `TP_SIZE` | `1` | 可见卡数量 | 自动推导 |
 | `PYTHONPATH` | checkout 的 `python` 目录 | 优先加载被测源码及可选本地 kernel 包 | 自动派生 |
@@ -102,4 +103,14 @@ sglang serve \
 
 - NPU 用例覆盖单 attention DP rank、标准文本模型和单条冷请求。并发顺序、已有缓存命中和继续 chunk 的拼批逻辑由上述调度单测覆盖。
 - 用例依赖当前版本的策略日志和 batch 日志格式，并固定 `C=1024`、page size 为 128。使用带额外切块对齐的模型或不同 page size 时，需要重新计算预期值。
-- 当前交付尚无 Ascend 真机结果。
+
+## GSM8K 200 题精度回归
+
+在仓库根目录运行。先初始化 CANN、选择一张空闲卡，并设置 `GSM8K_MODEL_PATH`、`GSM8K_DATA_PATH` 和 `GSM8K_ACCURACY`。阈值按同一环境、模型、题目和服务配置下关闭四个负载自适应参数的基线实测值减 0.02。A5 使用 FIA 时，两组均设置 `ASCEND_USE_FIA=1`。
+
+```bash
+export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+python3 -m unittest -v sglang.test.ascend.e2e.test_qwen3_gsm8k_shortest_prefill
+```
+
+用例默认使用 200 题、5-shot、temperature 0、每题最多生成 512 token。四个参数显式取 `H=1`、`S=2`、`R=0.125`、`D=1`。基线保持 `shortest-prefill-first`，执行前将同一测试类的 `other_args` 设置为文件中的 `BASE_ARGS`，以隔离这四个参数的影响。评分器输出逐题 HTML 和 JSON 指标文件，路径见评测日志。

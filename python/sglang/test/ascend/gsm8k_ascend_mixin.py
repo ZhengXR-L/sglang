@@ -30,6 +30,7 @@ class GSM8KAscendMixin(ABC):
     server_cmd = ""
     gsm8k_num_shots = 5
     num_questions = 200
+    gsm8k_data_path = None
     gsm8k_parallel = 128
 
     env = {
@@ -95,6 +96,7 @@ class GSM8KAscendMixin(ABC):
                 num_examples=self.num_questions,
                 num_threads=128,
                 num_shots=self.gsm8k_num_shots,
+                gsm8k_data_path=self.gsm8k_data_path,
             )
             metrics = run_eval(args)
             model_metrics["accuracy"] = metrics["score"]
