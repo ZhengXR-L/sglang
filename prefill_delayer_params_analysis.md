@@ -1,6 +1,6 @@
-# SGLang Prefill Delayer 参数分析
+# Prefill Delayer 参数分析
 >
-> **适用范围说明**：本文的参数总览、调用链与决策表分析以**新增的 `coalesce` 模式**为主线——`--prefill-delayer-fill-ratio` / `--prefill-delayer-stall-ticks` / `--prefill-delayer-ttft-ticks` / `--prefill-delayer-kv-high-watermark` 四个参数仅在 coalesce 模式下生效；默认的 `legacy` 模式仅在背景介绍与 `--prefill-delayer-mode` 一节作对照说明，其自身参数（`max_delay_passes` 等）不在本文展开范围。
+> **适用范围说明**：本文的参数总览、调用链与决策表分析以**新增的 `coalesce` 模式**为主线——`--prefill-delayer-fill-ratio` / `--prefill-delayer-stall-ticks` / `--prefill-delayer-ttft-ticks` / `--prefill-delayer-kv-high-watermark` 四个参数仅在 coalesce 模式下生效。
 
 ---
 
@@ -8,25 +8,25 @@
 
 在 DP Attention 场景下，一个 rank 频繁插入小批 prefill，可能打乱整个通信组的 decode 节奏，导致**相邻输出 token 之间的时间（ITL）明显抖动**。
 
-### 1.1 为什么各 rank 必须同步推进？
+### 1.1 问题
 
-以双卡 Attention DP、MLP TP 为例。每张卡独立计算 Attention，但只持有部分 MLP 权重，需要通过集合通信汇集输入、合并结果。
+以双卡 Attention DP、MLP TP 为例。每张卡独立计算 Attention，但只持有部分 MLP 权重，需要通过集合通信汇集输入、合并结果。因此存在以下问题：
 
-- **快的 rank 要等慢的 rank。** rank 0 做 prefill 时，rank 1 即使先完成 decode 的 Attention，也要在通信处等 rank 0，本轮耗时随之增加。
-- **空闲的 rank 也要参与通信。** 组内有任务时，空闲 rank 通过 IDLE 批次执行空转 forward，避免其他 rank 卡在通信处。
+- **跨 rank 同步等待**。 Rank 0 做 Prefill 时，Rank 1 即使先完成 Decode 的 Attention，也需要等待 Rank 0 到达集合通信点，拉长本轮 forward 耗时。
+- **小批 Prefill 效率低**。 频繁执行小批 Prefill，导致算子启动和集合通信的固定开销占比较高。
 
 ### 1.2 coalesce 的核心思想
 
 **让 decode 继续推进，把零散的 prefill 请求攒成大批，尽量让各 rank 同轮执行。决策表限制凑批等待的轮数。**
 
-- **同一 rank 合批**，摊薄算子启动和通信开销。
 - **多个 rank 同时做 prefill**，减少彼此等待的时间。
+- **同一 rank 合批**，减少算子下发时间和通信开销。
 
-代价是先到的请求可能要多等几轮，首字延迟（TTFT）随之增加。
+代价是先到的请求可能要多等几轮，TTFT随之增加。
 
 默认的 `legacy` 模式主要解决“忙的时候先别插队”。它根据槽位和队列等条件推迟准入，达到延迟上限后就允许尝试接纳现有请求，批次仍可能很小。`coalesce` 则有明确的组级凑批目标，通常等到各 rank 都能尝试 prefill 且全组填充达标才放行。
 
-**如果一直凑不满怎么办？** 第 4 节的 `decide_coalesce` 决策表规定了何时结束等待。没有 decode 可推进时直接放行。经过 decode 保护间隔后，KV 高水位、续块等待或凑批停滞等条件也能触发放行。即使这些条件都没触发，`ttft_ticks` 仍限制累计凑批等待轮数。保护间隔单独计数，放行后仍需通过资源准入检查，因此这个上限不能直接换算成用户看到的 TTFT。
+**如果一直凑不满怎么办？** 第 4 节的 `decide_coalesce` 决策表规定了何时结束等待。没有 decode 可推进时直接放行。经过 decode 保护间隔后，KV 高水位、续块等待或凑批停滞等条件也能触发放行。即使这些条件都没触发。
 
 ---
 
@@ -41,7 +41,6 @@
 | `--prefill-delayer-ttft-ticks` | `200` | 仅 coalesce | **绝对上限**：已就绪的组最多被 hold N 个 pass 后强制放行（同时决定 partial 半价阈值） |
 | `--prefill-delayer-kv-high-watermark` | `0.9` | 仅 coalesce | **内存压力兜底**：任一可建批 rank 的 KV 用量达到该值立即放行 |
 
-参数定义位于 [schedule.py L289-L356]；官方参数表见 [server_arguments.mdx L649-L715]。
 
 ---
 
@@ -117,7 +116,7 @@ sequenceDiagram
 | decode 间隔布防（prefill 跑完 → arm） | [scheduler.py L1647-L1665]、[prefill_delayer.py L518-L520] |
 | finalize 收尾与指标 | [prefill_delayer.py L606-L621]、L677-L715 |
 
-**"本 pass 不建批"的含义**：`return None` 意味着本轮不从 waiting queue 组 prefill 批——新请求不分配 KV、不发 forward；引擎本轮全部算力让给已有请求的 decode（[scheduler.py L4984-L4990]）。代价是排队请求 TTFT 每 hold 一个 pass 增加约一次 forward 时间。
+**"本 pass 不建批"的含义**：`return None` 意味着本轮不从 waiting queue 组 prefill 批——新请求不分配 KV、不发 forward；引擎本轮全部算力让给已有请求的 decode。代价是排队请求 TTFT 每 hold 一个 pass 增加约一次 forward 时间。
 
 
 
@@ -145,7 +144,7 @@ def decide_coalesce(...) -> Tuple[CoalesceState, bool, str]:
 | `partial` | `Sequence[int]` | 每 rank 是否有在途 chunked_req（长请求切了一半） | 列 4 |
 | `kv_high` | `Sequence[int]` | 每 rank KV 用量是否 ≥ `kv_high_watermark`（0/1） | 列 5 |
 
-其中 6 个 `Sequence` 是**同一个 all-gather 张量的 6 列**——每个 rank 把自己的 `[prefillable, running, min(pending, chunk), queue, partial, kv_high]` 打包（L532-L543），`all_gather_single` 后按列拆出（L547）。函数收到的是"DP 组内所有 rank 的本 pass 状态表"，每个 rank 读同一张表、跑同一个纯函数，决策结果天然一致。
+其中 6 个 `Sequence` 是**同一个 all-gather 张量的 6 列**——每个 rank 把自己的 `[prefillable, running, min(pending, chunk), queue, partial, kv_high]` 打包，`all_gather_single` 后按列拆出。函数收到的是"DP 组内所有 rank 的本 pass 状态表"，每个 rank 读同一张表、跑同一个纯函数，决策结果天然一致。
 
 **`params.chunk` 的取值**：
 
@@ -157,7 +156,7 @@ chunk_tokens=self.chunked_prefill_size or self.max_prefill_tokens,
 - `--chunked-prefill-size` 被禁用（-1）时回退 = **`--max-prefill-tokens`**；
 - 两者都无效时启动期 assert 失败（coalesce 需要 `chunk_tokens > 0`。
 
-chunk 在决策里起两个作用：fill 门槛的分母（`fill_ratio × chunk × num_prefillable`）与单 rank pending 的截断上限（超长请求不会抬高门槛，见 L136 与打包处 L536）。
+chunk 在决策里起两个作用：fill 门槛的分母（`fill_ratio × chunk × num_prefillable`）与单 rank pending 的截断上限（超长请求不会抬高门槛）。
 
 **返回值**：三元组 `Tuple[CoalesceState, bool, str]`：
 
@@ -167,7 +166,7 @@ chunk 在决策里起两个作用：fill 门槛的分母（`fill_ratio × chunk 
 | `bool` | 本 pass 是否放行 prefill（True=fire，False=hold） |
 | `str` | 决策原因标签（metrics 的 `output_reason`） |
 
-两个闭包构造所有返回值（L153-L158）：
+两个闭包构造所有返回值：
 
 ```python
 def fire(reason):        # 放行：清零 hold_ticks / stall
@@ -279,18 +278,18 @@ flowchart TD
 - **默认值**：`10`；**类型**：int
 - **作用**：**无进展看门狗**。fill 门槛可能永远凑不满（如再无新流量），若不放行则请求无限期 delay。`stall_ticks` 表示：连续 N 个 pass 组内 prefill 工作量（pending/可建批数/队列长度三者任一）无增长，就停止等待、放行现有工作。
 - **两个释放点**：
-  - `stall`（L179）：DP 全员可建批（对齐），但凑不满 fill 且无进展 → 放行；
-  - `stall_unaligned`（L174）：存在不可建批 rank；若其中有**空转 rank**（不可建批且 running==0，既无 prefill 也无 decode，只能等天降请求），等待毫无意义 → 放行其余 rank，空转 rank 跑 idle forward 保持 DP 同步。若缺席 rank 还有 decode（running>0）则不算空转——它跑完 decode 后可能变为可建批，继续 `hold("align")` 是有意义的。
+  - `stall`：DP 全员可建批（对齐），但凑不满 fill 且无进展 → 放行；
+  - `stall_unaligned`：存在不可建批 rank；若其中有**空转 rank**（不可建批且 running==0，既无 prefill 也无 decode，只能等天降请求），等待毫无意义 → 放行其余 rank，空转 rank 跑 idle forward 保持 DP 同步。若缺席 rank 还有 decode（running>0）则不算空转——它跑完 decode 后可能变为可建批，继续 `hold("align")` 是有意义的。
 - **调参**：调小 → 队列静止时更快放行，尾延迟好但凑批收益差；调大 → 更耐心，突发流量下凑批更好。观测 `output_reason="stall"` / `"stall_unaligned"` 频繁命中 → fill_ratio 偏高或流量稀疏。
 
 ### 5.4 `--prefill-delayer-ttft-ticks`
 
 - **默认值**：`200`；**类型**：int ≥1
 - **作用**：**绝对上限保险丝**——一个已就绪的 prefill 组最多被 hold N 个 pass 后无条件放行。名字含义：直接为排队请求的 TTFT 最坏情况封顶（每 hold 一个 pass ≈ 多等一次 forward）。
-- **hold_ticks 计数规则**（L156-L158）：`fill_wait` / `align` 计数；`interval` 不计数（主动的 decode 保护不算白等）；任何 fire 清零；新工作到来不清零（与 stall 的关键区别）。注意 `hold_ticks` 是**单一计数器**，跨 align/fill_wait 持续累计。
+- **hold_ticks 计数规则**：`fill_wait` / `align` 计数；`interval` 不计数（主动的 decode 保护不算白等）；任何 fire 清零；新工作到来不清零（与 stall 的关键区别）。注意 `hold_ticks` 是**单一计数器**，跨 align/fill_wait 持续累计。
 - **两个释放点**：
-  - `ttft`（L168）：`hold_ticks ≥ ttft_ticks`，不管 fill 减没凑满、stall 有没有进展，必放；
-  - `partial`（L170）：组内有在途 chunked_req（`chunked_req is not None`）且 `hold_ticks ≥ ttft_ticks/2`。**减半原因**：该长请求的前缀 KV 已占住、输出还没开始，在途时间全额计入其 TTFT，比队列里未动的新请求更亏，chunk 之间的空窗不能拖太久。
+  - `ttft`：`hold_ticks ≥ ttft_ticks`，不管 fill 减没凑满、stall 有没有进展，必放；
+  - `partial`：组内有在途 chunked_req（`chunked_req is not None`）且 `hold_ticks ≥ ttft_ticks/2`。**减半原因**：该长请求的前缀 KV 已占住、输出还没开始，在途时间全额计入其 TTFT，比队列里未动的新请求更亏，chunk 之间的空窗不能拖太久。
 - **与 ttft_ticks 的本质区别**：stall 是**进展感知**上限——只要持续有新请求进来，`stall` 不断清零、永不触发；ttft 是**绝对**上限——不管有没有进展，等满就放。慢流量场景 stall 先触发；持续高流量场景 ttft 兜底。
 - **调参**：调大 → 极端情况凑批机会更多，但最坏 TTFT 更大；调小 → TTFT 上界收紧。
 
@@ -339,7 +338,7 @@ curl -fsS http://127.0.0.1:30000/metrics \
   | grep 'dp_rank="0"' | grep -v 'output_reason=""'
 ```
 
-以下数据来自 88 环境的 Ascend 双卡实测，模型为 Qwen3-0.6B，使用默认 coalesce 参数，最大并发为 4。第一轮包含 4 条预热请求和 40 条正式请求。下方摘录轮末快照，省略重复标签。
+以下数据来自实测，模型为 Qwen3-0.6B，使用默认 coalesce 参数，最大并发为 4。第一轮包含 4 条预热请求和 40 条正式请求。下方摘录轮末快照，省略重复标签。
 
 ```text
 sglang:prefill_delayer_outcomes_total{dp_rank="0",output_reason="align",output_allow="false",actual_execution="false"} 85.0
@@ -361,7 +360,7 @@ sglang:prefill_delayer_outcomes_total{dp_rank="0",output_reason="no_decode",outp
 
 ---
 
-## 7. 参数用法（以 Ascend NPU 为例）
+## 7. 参数用法（以 Ascend 为例）
 
 ### 7.1 如何开启和切换模式
 
@@ -372,13 +371,11 @@ sglang:prefill_delayer_outcomes_total{dp_rank="0",output_reason="no_decode",outp
 | 关闭延迟，作为对照组 | 省略 `--enable-prefill-delayer` 及相关选项 |
 | 使用 `coalesce` | `--enable-prefill-delayer --prefill-delayer-mode coalesce`，其余四项省略时使用默认值 |
 
-### 7.2 双卡启动示例
-
-在已安装当前分支 SGLang、已加载 CANN 环境的 Linux 主机上，将模型路径和 NPU 编号替换为实际值。示例显式写出四个默认值，便于逐项调整。首次对比将 decode 保护间隔设为 0，便于观察凑批本身引入的等待。
+### 7.2 启动示例
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1
-export MODEL_PATH=/models/Qwen3-8B
+export MODEL_PATH=/models/Qwen3-0.6B
 
 sglang serve \
   --model-path "$MODEL_PATH" --device npu --attention-backend ascend \
@@ -396,26 +393,15 @@ sglang serve \
 
 启动时查找 `PrefillDelayer coalesce mode` 日志，核对 `dp_size=2` 和 `chunk=1024`。当前分支将命令行的 chunk 大小按 attention DP 数量平分，每个 rank 最多贡献 `2048 ÷ 2 = 1024` 个 token。两边都就绪后，全组至少需要 `ceil(0.9 × 1024 × 2) = 1844` 个待算 token 才能通过 `fill` 分支。
 
-### 7.3 如何根据现象调参
-
-先用默认值跑一轮，再固定模型、并发、请求到达顺序和输入输出长度，每次只改一项。下表给出从默认值出发的试验点。
-
-| 观测到的现象 | 尝试修改的启动参数 | 预期变化与验证重点 |
-|---|---|---|
-| 各 rank 已就绪，经常 `fill_wait`，TTFT 偏高 | `--prefill-delayer-fill-ratio 0.75` | 双卡示例中目标从 1,844 降至 1,536 个 token。观察 TTFT 是否下降，以及小批 prefill 增多后 ITL 是否变差 |
-| 突发流量结束后，最后一小批经常等到 `stall` 才放行 | `--prefill-delayer-stall-ticks 5` | 停滞阈值从 10 轮降到 5 轮。若卡在 `align` 且未就绪的 rank 都在 decode，仍需等其他放行条件 |
-| 新请求持续到达，反复重置 `stall`，累计等待过长 | `--prefill-delayer-ttft-ticks 100` | 普通凑批等待上限从 200 轮降到 100 轮，续块从 100 轮降到 50 轮。用客户端 P99 TTFT 判断实际改善 |
-| 经常到 `kv_high` 才放行，届时 KV 余量已限制实际组批 | `--prefill-delayer-kv-high-watermark 0.85` | 将触发点从 90% 提前到 85%。对比实际接纳的 token 数、KV 使用率和请求回退次数 |
-
 ---
 
-## 8. Ascend 双卡实测：短请求持续到达时，coalesce 能带来多少收益？
+## 8. 使用场景：短请求持续到达时，coalesce 能带来多少收益？
 
 在已有请求持续 decode 时，新到的短请求很容易单独形成小批 prefill。本次实测中，开启 coalesce 后，**输出吞吐提升 12.79%，P99 ITL 降低 42.43%，同时 P50 TTFT 增加 86.69 ms**。用户通常要多等一会儿才能看到首字，但生成过程中较长的出字间隔明显缩短。
 
 ### 8.1 对照组和实验组区别
 
-两组在 88 环境的 `sglang-lzx-B060` 容器内依次使用同一对 Ascend 910 设备（8、9 号）。对照组关闭 Prefill Delayer，实验组在相同的服务配置上加入下面的参数。
+对照组关闭 Prefill Delayer，实验组在相同的服务配置上加入下面的参数。
 
 ```bash
 --enable-prefill-delayer \
@@ -455,9 +441,7 @@ sglang serve \
 
 ### 8.3 coalesce 在这批请求上如何发挥作用？
 
-**第一步，给短请求留出一起组批的时间。** 每个 rank 的 chunk 为 1,024，全组目标为 `0.5 × 1024 × 2 = 1024` 个待算 token。假设两个 rank 各收到一条 150 token 的请求，两边都已就绪，但合计只有 300 个 token。此时若还有 decode 可推进，且没有触发提前放行条件，调度器就会选择 `fill_wait`。等待期间，已有请求继续生成，新请求可以加入队列。
-
-**第二步，达到目标或等待上限就放行。** 以实验组第 2 轮为例，下面是 rank 0 在压测前后两次 `/metrics` 快照的计数差。该窗口包含预热，记录的是调度决策次数，同一请求可能经历多轮等待。
+**给短请求留出一起组批的时间。** 每个 rank 的 chunk 为 1,024，全组目标为 `0.5 × 1024 × 2 = 1024` 个待算 token。假设两个 rank 各收到一条 150 token 的请求，两边都已就绪，但合计只有 300 个 token。此时若还有 decode 可推进，且没有触发提前放行条件，调度器就会选择 `fill_wait`。等待期间，已有请求继续生成，新请求可以加入队列。
 
 | 决策原因 | 次数 | 当时的调度行为 |
 |---|---:|---|
@@ -484,13 +468,13 @@ sglang serve \
 
 先到的请求要等凑批结束才能开始 prefill，这段等待计入 TTFT。本次实验的 P50 TTFT 从 153.88 ms 增至 240.57 ms。
 
-### 8.5 一句话总结与适用场景
+### 8.5 适用场景
 
 **当系统的性能瓶颈来自频繁的小批 Prefill 打断 Decode，以及跨 rank 的计算负载不均衡时，Coalesce 可以通过适当牺牲 TTFT，换取更高的吞吐量和更稳定的 Decode 执行节奏。**
 
 **适用场景：**
 
-- 中高并发的流式对话服务中，短请求频繁到达，Decode 持续运行，KV 余量充足。
+- 中高并发的流式对话服务中，短请求频繁到达，Decode 持续运行。
 - 各 rank 的请求到达时间略有错开，短暂等待就能合批。
 - 业务能接受首字稍晚，以换取更高的吞吐量和更流畅的输出。
 
