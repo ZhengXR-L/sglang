@@ -316,19 +316,13 @@ flowchart TD
 PrefillDelayer coalesce mode: CoalesceParams(dp_size=2, chunk=1024, interval=0, fill_ratio=0.9, stall_ticks=10, ttft_ticks=200)
 ```
 
-在已有 decode 持续运行时分批送入新请求。单独发送一条冷启动请求通常会触发 `no_decode`，很难观察到凑批。在服务所在环境另开终端，按第 7.2 节的端口查询。
+### 6.2 观测示例
 
-```bash
-curl -fsS http://127.0.0.1:30000/metrics | grep '^sglang:prefill_delayer_'
-```
 
 | 指标 | 类型 | 观察重点 |
 |---|---|---|
 | `sglang:prefill_delayer_outcomes_total` | Counter | `output_reason` 记录本轮决策原因，`output_allow` 表示全组是否放行，`actual_execution` 表示本地是否实际建成 prefill 批次 |
 | `sglang:prefill_delayer_wait_forward_passes` | Histogram | 本地实际建批时记录累计凑批等待轮数，包含 `align` 和 `fill_wait`，不含 `interval` |
-| `sglang:prefill_delayer_wait_seconds` | Histogram | 当前分支的 coalesce 路径未单独填入等待秒数。即使 `_sum` 为 0，也可能发生过等待，端到端 TTFT 请从客户端测量 |
-
-### 6.2 如何从输出判断等待和放行的原因？
 
 多个 rank 会上报同一轮协商结果，统计全组决策次数时取一个 rank 即可。
 
@@ -356,15 +350,13 @@ sglang:prefill_delayer_outcomes_total{dp_rank="0",output_reason="no_decode",outp
 | `stall` | 0 | 11 | 11 | 全员就绪后凑批停滞，提前放行 |
 | `no_decode` | 2 | 13 | 11 | 组内没有 decode 可以推进，直接放行 |
 
-本轮 rank 0 实际建成 22 个 prefill 批次，其中 11 次因 `stall` 放行，11 次因 `no_decode` 放行。没有一次通过 `fill` 放行。若要判断是否值得降低填充目标，可结合 prefill 日志中的 `#new-token` 查看实际批次大小，再按第 7.3 节对比调参前后的吞吐量、P99 TTFT 和 P99 ITL。
-
 ---
 
 ## 7. 参数用法（以 Ascend 为例）
 
 ### 7.1 如何开启和切换模式
 
-在承担 prefill 的服务上保持 overlap 调度开启。下面配置任选一种，修改启动参数后重启服务。
+下面配置任选一种，修改启动参数后重启服务。
 
 | 目的 | 在现有启动命令中使用的参数 |
 |---|---|
@@ -391,11 +383,11 @@ sglang serve \
   --prefill-delayer-kv-high-watermark 0.9
 ```
 
-启动时查找 `PrefillDelayer coalesce mode` 日志，核对 `dp_size=2` 和 `chunk=1024`。当前分支将命令行的 chunk 大小按 attention DP 数量平分，每个 rank 最多贡献 `2048 ÷ 2 = 1024` 个 token。两边都就绪后，全组至少需要 `ceil(0.9 × 1024 × 2) = 1844` 个待算 token 才能通过 `fill` 分支。
+将chunk 大小按 attention DP 数量平分，每个 rank 最多贡献 `2048 ÷ 2 = 1024` 个 token。两边都就绪后，全组至少需要 `ceil(0.9 × 1024 × 2) = 1844` 个待算 token 才能通过 `fill` 分支。
 
 ---
 
-## 8. 使用场景：短请求持续到达时，coalesce 能带来多少收益？
+## 8. 使用场景
 
 在已有请求持续 decode 时，新到的短请求很容易单独形成小批 prefill。本次实测中，开启 coalesce 后，**输出吞吐提升 12.79%，P99 ITL 降低 42.43%，同时 P50 TTFT 增加 86.69 ms**。用户通常要多等一会儿才能看到首字，但生成过程中较长的出字间隔明显缩短。
 
@@ -454,7 +446,7 @@ sglang serve \
 
 这 41 次有明确原因的放行中，只有 9 次达到填充目标，另有 30 次由 `stall` 或 `ttft` 触发。**即使最终没凑到 1,024 个 token，等待期间到达的请求仍有机会合并到同一批。**
 
-### 8.4 为什么吞吐提高了，首字却更慢？
+### 8.4 吞吐提高，首字变慢
 
 从每轮清空缓存后的 `Prefill batch` 日志统计两个 rank 实际建成的非空本地批次，取 3 轮中位数。同一个 pass 中两个 rank 各建一批会计为两个本地批次，因此下表的批次数与全组决策次数口径不同。
 
