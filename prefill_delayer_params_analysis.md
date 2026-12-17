@@ -17,16 +17,14 @@
 
 ### 1.2 coalesce 的核心思想
 
-**让 decode 继续推进，把零散的 prefill 请求攒成大批，尽量让各 rank 同轮执行。决策表限制凑批等待的轮数。**
+**让 decode 继续推进，把零散的 prefill 请求攒成大批，尽量让各 rank 同轮执行。**
 
 - **多个 rank 同时做 prefill**，减少彼此等待的时间。
 - **同一 rank 合批**，减少算子下发时间和通信开销。
 
 代价是先到的请求可能要多等几轮，TTFT随之增加。
 
-默认的 `legacy` 模式主要解决“忙的时候先别插队”。它根据槽位和队列等条件推迟准入，达到延迟上限后就允许尝试接纳现有请求，批次仍可能很小。`coalesce` 则有明确的组级凑批目标，通常等到各 rank 都能尝试 prefill 且全组填充达标才放行。
-
-**如果一直凑不满怎么办？** 第 4 节的 `decide_coalesce` 决策表规定了何时结束等待。没有 decode 可推进时直接放行。经过 decode 保护间隔后，KV 高水位、续块等待或凑批停滞等条件也能触发放行。即使这些条件都没触发。
+**如果一直凑不满怎么办？** 决策表限制凑批等待的轮数。没有 decode 可推进时直接放行。经过 decode 保护间隔后，KV 高水位、续块等待或凑批停滞等条件也能触发放行。
 
 ---
 
@@ -137,7 +135,7 @@ def decide_coalesce(...) -> Tuple[CoalesceState, bool, str]:
 | `state` | `CoalesceState` | 跨 pass 状态机：`interval_remaining`（decode 保护剩余 pass 数）、`hold_ticks`、`stall`、三个 prev 快照 | delayer 自己维护，即上一 pass 的返回值 |
 | `params` | `CoalesceParams` | 启动期定死的配置：`dp_size`、`chunk`、`interval`（= prefill_decode_interval）、`fill_ratio`、`stall_ticks`、`ttft_ticks` | CLI 参数，不可变 |
 | `armed` | `bool` | "上一 pass 组内确实跑了 prefill"标志——True 时本 pass 的 decode 保护间隔从头重数（`remaining = params.interval`），False 时继续递减旧值 | 上 pass 组内建了 prefill 批则置位 |
-| `prefillable` | `Sequence[int]` | 每 rank 一列（0/1）：本 rank 有没有可建的 prefill 工作（判定规则见 3.3） | all-gather 列 0 |
+| `prefillable` | `Sequence[int]` | 每 rank 一列（0/1）：本 rank 有没有可建的 prefill 工作 | all-gather 列 0 |
 | `running` | `Sequence[int]` | 每 rank running batch 大小（在跑 decode 的请求数） | 列 1 |
 | `pending` | `Sequence[int]` | 每 rank 待 prefill 的 token 数（chunked 剩余 + 队列逐个累加，已截断到 chunk） | 列 2 |
 | `queue` | `Sequence[int]` | 每 rank waiting queue 长度 | 列 3 |
@@ -322,7 +320,7 @@ PrefillDelayer coalesce mode: CoalesceParams(dp_size=2, chunk=1024, interval=0, 
 | 指标 | 类型 | 观察重点 |
 |---|---|---|
 | `sglang:prefill_delayer_outcomes_total` | Counter | `output_reason` 记录本轮决策原因，`output_allow` 表示全组是否放行，`actual_execution` 表示本地是否实际建成 prefill 批次 |
-| `sglang:prefill_delayer_wait_forward_passes` | Histogram | 本地实际建批时记录累计凑批等待轮数，包含 `align` 和 `fill_wait`，不含 `interval` |
+
 
 多个 rank 会上报同一轮协商结果，统计全组决策次数时取一个 rank 即可。
 
@@ -448,7 +446,7 @@ sglang serve \
 
 ### 8.4 吞吐提高，首字变慢
 
-从每轮清空缓存后的 `Prefill batch` 日志统计两个 rank 实际建成的非空本地批次，取 3 轮中位数。同一个 pass 中两个 rank 各建一批会计为两个本地批次，因此下表的批次数与全组决策次数口径不同。
+从 `Prefill batch` 日志统计两个 rank 实际建成的非空本地批次。同一个 pass 中两个 rank 各建一批会计为两个本地批次，因此下表的批次数与全组决策次数口径不同。
 
 | 实际组批指标 | 对照组 | 实验组 | 相对变化 |
 |---|---:|---:|---:|
