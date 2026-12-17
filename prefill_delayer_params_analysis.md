@@ -1,6 +1,6 @@
 # Prefill Delayer 参数分析
 >
-> **适用范围说明**：本文的参数总览、调用链与决策表分析以**新增的 `coalesce` 模式**为主线——`--prefill-delayer-fill-ratio` / `--prefill-delayer-stall-ticks` / `--prefill-delayer-ttft-ticks` / `--prefill-delayer-kv-high-watermark` 四个参数仅在 coalesce 模式下生效。
+> **说明**：本文主要分析**新增的 `coalesce` 模式的5个参数**——`--prefill-delayer-mode` /`--prefill-delayer-fill-ratio` / `--prefill-delayer-stall-ticks` / `--prefill-delayer-ttft-ticks` / `--prefill-delayer-kv-high-watermark`。
 
 ---
 
