@@ -470,7 +470,7 @@ class DenseDwdp:
         )
         self.latent = (
             DwdpWeights("latent projections", latent_layers, **common)
-            if latent_layers and not _is_npu
+            if latent_layers
             else None
         )
         self.kda = (
@@ -480,7 +480,7 @@ class DenseDwdp:
         )
         self.mla = (
             DwdpWeights("MLA", mla_layers, release_after_attn=True, **common)
-            if mla_layers and not _is_npu
+            if mla_layers
             else None
         )
         self._families: List[DwdpWeights] = [

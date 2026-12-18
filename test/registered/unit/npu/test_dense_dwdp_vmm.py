@@ -61,6 +61,16 @@ class TestDenseDwdpVmm(unittest.TestCase):
                             torch.equal(store.param_view(active, i), expected)
                         )
 
+    def test_latent_down_up_and_gate(self):
+        for world in (2, 4, 8):
+            with self.subTest(world=world):
+                self._round_trip([((16, 24), 1), ((24, 16), 1), ((8, 24), 1)], world)
+
+    def test_mla_contiguous_and_strided_output(self):
+        for output in [((16, 8), 1), ((7, 8), 0)]:
+            with self.subTest(output=output):
+                self._round_trip([output, ((8, 16), 1), ((12, 8), 1), ((4, 8), 1)], 4)
+
     def test_kda_merged_input_and_strided_output(self):
         self._round_trip([((32, 8), 4), ((7, 8), 0)], 2)
 

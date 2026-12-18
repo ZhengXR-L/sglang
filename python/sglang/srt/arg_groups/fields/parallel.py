@@ -276,8 +276,8 @@ class Parallel(msgspec.Struct):
     dense_dwdp_size: A[
         Optional[int],
         (
-            "DWDP group size for eligible dense projections and shared "
-            "experts. Each rank keeps 1/N and prefetches peer shards over "
+            "DWDP group size for eligible attention, shared expert, latent MoE and "
+            "router weights. Each rank keeps 1/N and prefetches peer shards over "
             "NVLink on NVIDIA GPUs or through CANN VMM on Ascend NPUs. Kimi-K3 PD "
             "prefill with attention DP only; must divide the attention-DP size."
         ),

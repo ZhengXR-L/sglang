@@ -2915,7 +2915,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--dense-dwdp-size`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DWDP group size for eligible dense projections and shared experts. Each rank keeps 1/N and prefetches peer shards over NVLink on NVIDIA GPUs or through CANN VMM on Ascend NPUs. Kimi-K3 PD prefill with attention DP only; must divide the attention-DP size.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DWDP group size for eligible attention, shared expert, latent MoE and router weights. Each rank keeps 1/N and prefetches peer shards over NVLink on NVIDIA GPUs or through CANN VMM on Ascend NPUs. Kimi-K3 PD prefill with attention DP only; must divide the attention-DP size.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
