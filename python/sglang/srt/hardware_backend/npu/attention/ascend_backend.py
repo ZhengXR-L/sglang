@@ -133,10 +133,10 @@ class ForwardMetadata:
     uniform_query_len: Optional[int] = None
     # Flash attention scheduling plan.
     fa_metadata: Optional[torch.Tensor] = None
-    # cann/ops-transformer FlashAttn device-side lengths and plan.
+    # CANN FlashAttn requires positive KV lengths for padded rows.
     cann_seq_lens: Optional[torch.Tensor] = None
-    cann_cu_seqlens_q: Optional[torch.Tensor] = None
-    cann_fa_metadata: Optional[torch.Tensor] = None
+    # Paged MTP uses its own fixed verify width.
+    paged_mtp_cu_seqlens_q: Optional[torch.Tensor] = None
     # Q-scale layout shared by the scheduling plan and query quantization.
     fa_layout_q_descale: str = "TND"
 
@@ -1121,13 +1121,13 @@ class AscendAttnBackend(AttentionBackend):
         if metadata.cann_seq_lens is None:
             metadata.cann_seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
         query_len = metadata.uniform_query_len
-        if metadata.cann_cu_seqlens_q is None:
+        if metadata.cu_seqlens_q is None:
             if query_len is None:
-                metadata.cann_cu_seqlens_q = torch.zeros(
+                metadata.cu_seqlens_q = torch.zeros(
                     bs + 1, dtype=torch.int32, device=self.device
                 )
             else:
-                metadata.cann_cu_seqlens_q = torch.arange(
+                metadata.cu_seqlens_q = torch.arange(
                     0,
                     (bs + 1) * query_len,
                     query_len,
@@ -1153,13 +1153,13 @@ class AscendAttnBackend(AttentionBackend):
                 extend_seq_lens[:bs],
                 dim=0,
                 dtype=torch.int32,
-                out=metadata.cann_cu_seqlens_q[1:],
+                out=metadata.cu_seqlens_q[1:],
             )
         schedule = self.cann_flash_attn_metadata(
             self.cann_fa_num_heads,
             self.cann_fa_num_kv_heads,
             self.cann_fa_head_dim,
-            cu_seqlens_q=metadata.cann_cu_seqlens_q,
+            cu_seqlens_q=metadata.cu_seqlens_q,
             seqused_kv=metadata.cann_seq_lens,
             max_seqlen_q=query_len or -1,
             mask_mode=0 if forward_mode.is_decode_or_idle() else 3,
@@ -1169,9 +1169,9 @@ class AscendAttnBackend(AttentionBackend):
             layout_kv="PA_BBND",
             layout_out="TND",
         )
-        if metadata.cann_fa_metadata is None:
-            metadata.cann_fa_metadata = torch.empty_like(schedule)
-        metadata.cann_fa_metadata.copy_(schedule)
+        if metadata.fa_metadata is None:
+            metadata.fa_metadata = torch.empty_like(schedule)
+        metadata.fa_metadata.copy_(schedule)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         total_context_len = self.max_kv_len + self.page_size - 1
@@ -1697,8 +1697,8 @@ class AscendAttnBackend(AttentionBackend):
         width = self.speculative_num_draft_tokens
         # Preserve input prefixes and captured buffer addresses.
         metadata.seq_lens.copy_(torch.where(prefix_lens > 0, prefix_lens + width, 0))
-        if metadata.cu_seqlens_q is None:
-            metadata.cu_seqlens_q = torch.arange(
+        if metadata.paged_mtp_cu_seqlens_q is None:
+            metadata.paged_mtp_cu_seqlens_q = torch.arange(
                 0,
                 (prefix_lens.numel() + 1) * width,
                 width,
@@ -1722,7 +1722,7 @@ class AscendAttnBackend(AttentionBackend):
                 -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
             ),
             seq_lens=self.forward_metadata.seq_lens[:bs],
-            cu_q_lens=self.forward_metadata.cu_seqlens_q[: bs + 1],
+            cu_q_lens=self.forward_metadata.paged_mtp_cu_seqlens_q[: bs + 1],
             block_tables=self.forward_metadata.block_tables[:bs],
             page_size=self.page_size,
             num_q_heads=layer.tp_q_head_num,
@@ -2705,9 +2705,9 @@ class AscendAttnBackend(AttentionBackend):
                             -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
                         ),
                         block_table=self.forward_metadata.block_tables,
-                        cu_seqlens_q=self.forward_metadata.cann_cu_seqlens_q,
+                        cu_seqlens_q=self.forward_metadata.cu_seqlens_q,
                         seqused_kv=self.forward_metadata.cann_seq_lens,
-                        metadata=self.forward_metadata.cann_fa_metadata,
+                        metadata=self.forward_metadata.fa_metadata,
                         attn_mask=self.mix_mask,
                         mask_mode=3,
                         softmax_scale=layer.scaling,
@@ -3687,9 +3687,9 @@ class AscendAttnBackend(AttentionBackend):
                             -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
                         ),
                         block_table=self.forward_metadata.block_tables,
-                        cu_seqlens_q=self.forward_metadata.cann_cu_seqlens_q,
+                        cu_seqlens_q=self.forward_metadata.cu_seqlens_q,
                         seqused_kv=self.forward_metadata.cann_seq_lens,
-                        metadata=self.forward_metadata.cann_fa_metadata,
+                        metadata=self.forward_metadata.fa_metadata,
                         attn_mask=self.mix_mask,
                         mask_mode=3,
                         softmax_scale=layer.scaling,
@@ -4258,9 +4258,9 @@ class AscendAttnBackend(AttentionBackend):
                 ),
                 v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim),
                 block_table=self.forward_metadata.block_tables,
-                cu_seqlens_q=self.forward_metadata.cann_cu_seqlens_q,
+                cu_seqlens_q=self.forward_metadata.cu_seqlens_q,
                 seqused_kv=self.forward_metadata.cann_seq_lens,
-                metadata=self.forward_metadata.cann_fa_metadata,
+                metadata=self.forward_metadata.fa_metadata,
                 attn_mask=None,
                 mask_mode=0,
                 softmax_scale=layer.scaling,
@@ -4718,9 +4718,9 @@ class AscendAttnBackend(AttentionBackend):
                             -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
                         ),
                         block_table=self.forward_metadata.block_tables,
-                        cu_seqlens_q=self.forward_metadata.cann_cu_seqlens_q,
+                        cu_seqlens_q=self.forward_metadata.cu_seqlens_q,
                         seqused_kv=self.forward_metadata.cann_seq_lens,
-                        metadata=self.forward_metadata.cann_fa_metadata,
+                        metadata=self.forward_metadata.fa_metadata,
                         attn_mask=None,
                         mask_mode=0,
                         softmax_scale=layer.scaling,
