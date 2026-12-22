@@ -50,7 +50,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
-from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -67,6 +67,7 @@ from sglang.srt.utils import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 import logging
@@ -384,20 +385,12 @@ class AscendAttnBackend(AttentionBackend):
                 model_runner.token_to_kv_pool,
                 modelslim_cache_layout,
             )
-        # Disable the host length mirror only if no attention layer needs
-        # the FIA fallback for sinks or sliding-window attention.
+        # Sink layers fall back to FIA and still need the host length mirror.
         self.use_cann_flash_attn = (
             envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get()
             and not self.use_mla
             and not self.use_quant_flash_attn
             and not model_runner.model_config.has_attention_sinks
-            and not model_runner.is_hybrid_swa
-            and not any(
-                isinstance(layer, RadixAttention)
-                and layer.sliding_window_size is not None
-                and layer.sliding_window_size >= 0
-                for layer in model_runner.model.modules()
-            )
         )
         if self.use_cann_flash_attn:
             from cann_ops_transformer.ops import flash_attn, flash_attn_metadata
