@@ -1,15 +1,14 @@
 import json
 
 import requests
-import torch
 
-from sglang.srt.sampling.watermarking.synthid.algorithm import (
-    SynthIDConfig,
-    compute_g_values_torch,
-)
-from sglang.srt.sampling.watermarking.synthid.state import SynthIDStatePool
+from sglang.srt.sampling.watermarking.synthid.algorithm import SynthIDConfig
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.synthid_utils import SYNTHID_TEST_KEYS
+from sglang.test.synthid_utils import (
+    SYNTHID_TEST_KEYS,
+    synthid_g_values,
+    synthid_z_score,
+)
 from sglang.test.test_utils import (
     DEFAULT_DRAFT_MODEL_EAGLE3,
     DEFAULT_TARGET_MODEL_EAGLE3,
@@ -46,26 +45,14 @@ _PROMPTS = [
 def _g_values(output_ids):
     """The g-values of one output at its watermarked positions, each the mean
     over the keys, replayed from a fresh slot as the server seeds a request."""
-    pool = SynthIDStatePool(_CONFIG, 1, "cpu")
-    slots = torch.zeros(1, dtype=torch.int64)
-    keys = torch.tensor(_CONFIG.keys)
-    pool.seed(slots, [[]])
-    g_values = []
-    for token_id in output_ids:
-        context_hash, watermarked = pool.current(slots)
-        if watermarked.item():
-            g = compute_g_values_torch(context_hash, torch.tensor([[token_id]]), keys)
-            g_values.append(g.float().mean().item())
-        pool.commit(slots, torch.tensor([token_id]))
-    return g_values
+    return synthid_g_values(output_ids, _CONFIG)
 
 
 def _z_score(g_values):
     """Without the watermark each of a position's per-key g-values is a fair
     coin, so the mean over n positions has standard deviation
     0.5 / sqrt(n * len(keys)); a z-score of 4 is a 3e-5 false positive."""
-    mean = sum(g_values) / len(g_values)
-    return (mean - 0.5) * 2 * (len(g_values) * len(_CONFIG.keys)) ** 0.5
+    return synthid_z_score(g_values, len(_CONFIG.keys))
 
 
 class SynthIDServerTest(CustomTestCase):

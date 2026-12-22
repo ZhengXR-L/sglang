@@ -1427,6 +1427,26 @@ class TestPrepareServerArgs(CustomTestCase):
 
 
 class TestWatermarkServerArgs(CustomTestCase):
+    def _resolve_watermark_args(self, algorithm, config):
+        from sglang.srt.sampling.watermarking.synthid import adapter
+
+        args = ServerArgs(
+            model_path="dummy",
+            device="npu",
+            enable_watermark=True,
+            watermark_algorithm=algorithm,
+            watermark_config=json.dumps(config),
+        )
+        serving_hook.handle_watermark_config(args)
+        with (
+            patch.object(adapter, "is_cuda", return_value=False),
+            patch.object(adapter, "is_npu", return_value=True),
+        ):
+            validation_hook.check_watermark_server_args(args)
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        return resolving_view(args)
+
     def test_unknown_algorithm_refused_with_watermarking_off(self):
         with self.assertRaisesRegex(ValueError, "unknown --watermark-algorithm"):
             validation_hook.check_watermark_server_args(
@@ -1437,6 +1457,85 @@ class TestWatermarkServerArgs(CustomTestCase):
         from sglang.srt.sampling.watermarking import runtime
 
         self.assertEqual(sorted(runtime._ADAPTERS), sorted(WATERMARK_ALGORITHM_CHOICES))
+
+    def test_npu_resolves_key_config_for_both_algorithms(self):
+        gumbel = self._resolve_watermark_args(
+            "gumbel",
+            {
+                "key": "0123456789abcdef",
+                "key_b": "fedcba9876543210",
+                "context_window": 3,
+                "mixing_probability": 0.4,
+                "max_probability": 0.9,
+                "default_enabled": True,
+            },
+        )
+        self.assertEqual(gumbel.watermark_key, "0123456789abcdef")
+        self.assertEqual(gumbel.watermark_key_b, "fedcba9876543210")
+        self.assertEqual(gumbel.watermark_context_window, 3)
+        self.assertAlmostEqual(gumbel.watermark_mixing_probability, 0.4)
+        self.assertAlmostEqual(gumbel.watermark_max_probability, 0.9)
+        self.assertTrue(gumbel.watermark_default_enabled)
+
+        synthid = self._resolve_watermark_args(
+            "synthid",
+            {
+                "keys": [11, 22, 33],
+                "ngram_len": 3,
+                "num_candidates": 64,
+                "context_history_size": 128,
+                "skip_first_ngram_calls": True,
+                "default_enabled": True,
+            },
+        )
+        self.assertEqual(synthid.watermark_keys, [11, 22, 33])
+        self.assertEqual(synthid.watermark_ngram_len, 3)
+        self.assertEqual(synthid.watermark_num_candidates, 64)
+        self.assertEqual(synthid.watermark_context_history_size, 128)
+        self.assertTrue(synthid.watermark_skip_first_ngram_calls)
+        self.assertTrue(synthid.watermark_default_enabled)
+
+    def test_watermark_config_and_device_validation(self):
+        with self.assertRaisesRegex(
+            ValueError, "--watermark-config requires --enable-watermark"
+        ):
+            validation_hook.check_watermark_server_args(
+                ServerArgs(
+                    model_path="dummy",
+                    device="npu",
+                    watermark_config=json.dumps({"key": "abcd"}),
+                )
+            )
+        with self.assertRaisesRegex(ValueError, "requires --device cuda or npu"):
+            validation_hook.check_watermark_server_args(
+                ServerArgs(
+                    model_path="dummy",
+                    device="cpu",
+                    enable_watermark=True,
+                    watermark_algorithm="gumbel",
+                    watermark_config=json.dumps({"key": "abcd"}),
+                )
+            )
+
+    def test_synthid_rejects_non_cuda_npu_platform(self):
+        from sglang.srt.sampling.watermarking.synthid import adapter
+
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            enable_watermark=True,
+            watermark_algorithm="synthid",
+            watermark_config=json.dumps({"keys": [11, 22]}),
+        )
+        serving_hook.handle_watermark_config(args)
+        with (
+            patch.object(adapter, "is_cuda", return_value=False),
+            patch.object(adapter, "is_npu", return_value=False),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "requires NVIDIA CUDA or Ascend NPU"
+            ):
+                validation_hook.check_watermark_server_args(args)
 
 
 class TestMmEncoderDataParallelLogging(CustomTestCase):
