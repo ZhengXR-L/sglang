@@ -9,6 +9,7 @@ from sgl_kernel_npu.operators.attention.gdn import (
     recurrent_gated_delta_rule,
 )
 from sgl_kernel_npu.operators.attention.gdn.gdn_utils import prepare_chunk_indices
+from sgl_kernel_npu.operators.mamba import causal_conv1d
 from sgl_kernel_npu.operators.norm import l2norm_fwd
 
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
@@ -148,7 +149,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         cache_indices = self.forward_metadata.mamba_cache_indices
 
         assert isinstance(mixed_qkv, torch.Tensor)
-        mixed_qkv = torch.ops.npu.causal_conv1d(
+        mixed_qkv = causal_conv1d(
             mixed_qkv,
             self._get_conv_weights_t(layer),
             conv_states=conv_states,
@@ -243,7 +244,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 dtype=torch.int32,
                 device=mixed_qkv.device,
             )
-            mixed_qkv = torch.ops.npu.causal_conv1d(
+            mixed_qkv = causal_conv1d(
                 mixed_qkv,
                 self._get_conv_weights_t(layer),
                 conv_states=conv_states,
@@ -265,7 +266,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             conv_states_for_prefill = conv_states[
                 :, -(kernel_size - 1) :, :
             ].contiguous()
-            mixed_qkv = torch.ops.npu.causal_conv1d(
+            mixed_qkv = causal_conv1d(
                 mixed_qkv,
                 self._get_conv_weights_t(layer),
                 conv_states=conv_states_for_prefill,
@@ -334,13 +335,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
 
             core_attn_out, last_recurrent_state, h = self.chunk_gdn(
-                query,
-                key,
-                value,
-                g,
-                beta,
-                ssm_states[cache_indices],
-                query_start_loc,
+                query, key, value, g, beta, ssm_states[cache_indices], query_start_loc
             )
 
             if last_recurrent_state is not None:
