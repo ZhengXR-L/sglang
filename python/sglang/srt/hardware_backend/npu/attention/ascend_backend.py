@@ -1143,8 +1143,6 @@ class AscendAttnBackend(AttentionBackend):
         torch.add(seq_lens, offset, out=metadata.seq_lens)
         if self.graph_mode and offset:
             metadata.seq_lens.masked_fill_(seq_lens == 0, 0)
-        # Keep the one-token CANN FlashAttn read for discarded padding rows.
-        metadata.seq_lens.clamp_(min=1)
         if query_len is None:
             torch.cumsum(
                 extend_seq_lens[:bs],
