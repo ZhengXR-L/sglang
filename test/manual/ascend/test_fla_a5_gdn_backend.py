@@ -299,14 +299,14 @@ class TestFlaA5GDNBackend(unittest.TestCase):
 
     def test_metadata_resets_between_batches(self):
         backend = make_backend([65, 3])
-        self.assertEqual(backend.fla_cu_seqlens, [0, 65, 68])
-        self.assertEqual(backend.fla_chunk_indices, [0, 0, 0, 1, 1, 0])
+        self.assertEqual(backend.fla_cu_seqlens, (0, 65, 68))
+        self.assertEqual(backend.fla_chunk_indices, (0, 0, 0, 1, 1, 0))
         backend.forward_metadata.query_start_loc = torch.tensor(
             [0, 1, 65], dtype=torch.int32, device="npu"
         )
         backend.prepare_gdn_inputs(2, ForwardMode.EXTEND, None)
-        self.assertEqual(backend.fla_cu_seqlens, [0, 1, 65])
-        self.assertEqual(backend.fla_chunk_indices, [0, 0, 1, 0])
+        self.assertEqual(backend.fla_cu_seqlens, (0, 1, 65))
+        self.assertEqual(backend.fla_chunk_indices, (0, 0, 1, 0))
         backend.prepare_gdn_inputs(2, ForwardMode.DECODE, None)
         self.assertIsNone(backend.fla_cu_seqlens)
         self.assertIsNone(backend.fla_chunk_indices)
