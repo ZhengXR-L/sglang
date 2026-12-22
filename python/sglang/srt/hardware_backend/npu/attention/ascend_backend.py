@@ -393,7 +393,10 @@ class AscendAttnBackend(AttentionBackend):
             and not model_runner.model_config.has_attention_sinks
         )
         if self.use_cann_flash_attn:
-            from cann_ops_transformer.ops import flash_attn, flash_attn_metadata
+            from sgl_kernel_npu.operators.attention import (
+                flash_attn,
+                flash_attn_metadata,
+            )
 
             self.cann_flash_attn = flash_attn
             self.cann_flash_attn_metadata = flash_attn_metadata
