@@ -133,8 +133,6 @@ class ForwardMetadata:
     uniform_query_len: Optional[int] = None
     # Flash attention scheduling plan.
     fa_metadata: Optional[torch.Tensor] = None
-    # Paged MTP uses its own fixed verify width.
-    paged_mtp_cu_seqlens_q: Optional[torch.Tensor] = None
     # Q-scale layout shared by the scheduling plan and query quantization.
     fa_layout_q_descale: str = "TND"
 
@@ -697,6 +695,7 @@ class AscendAttnBackend(AttentionBackend):
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
         )
+        use_paged_mtp = self.uses_paged_mtp(forward_batch.forward_mode)
         # MLA DCP prepares its local KV metadata below.
         # Data-driven branch: take the CPU-mirror path whenever the mirror is
         # present, instead of statically gating on needs_cpu_seq_lens. When the
@@ -714,6 +713,7 @@ class AscendAttnBackend(AttentionBackend):
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
             and not use_full_cann_block_table
+            and not use_paged_mtp
         ):
             seq_lens_max = forward_batch.seq_lens.max()
             if forward_batch.forward_mode.is_target_verify():
@@ -768,7 +768,7 @@ class AscendAttnBackend(AttentionBackend):
                 ]
                 // self.page_size
             )
-        if self.use_quant_flash_attn:
+        if self.use_quant_flash_attn and not use_paged_mtp:
             metadata = self.forward_metadata
             # Match QFA's query extent before DP padding; skip FIA's host metadata.
             seq_lens = forward_batch.seq_lens[: forward_batch._original_batch_size]
@@ -788,7 +788,7 @@ class AscendAttnBackend(AttentionBackend):
                 extend_seq_lens=forward_batch.extend_seq_lens,
             )
             return
-        if self.use_cann_flash_attn:
+        if self.use_cann_flash_attn and not use_paged_mtp:
             metadata = self.forward_metadata
             seq_lens = forward_batch.seq_lens[: forward_batch._original_batch_size]
             metadata.block_tables = metadata.block_tables[: seq_lens.shape[0]]
@@ -812,7 +812,7 @@ class AscendAttnBackend(AttentionBackend):
             self.forward_metadata.extend_seq_lens_cpu_int = (
                 forward_batch.extend_seq_lens.cpu().int()
             )
-        if not dense_mla_dcp_partial:
+        if not dense_mla_dcp_partial and not use_paged_mtp:
             if forward_batch.seq_lens is not None:
                 self.forward_metadata.seq_lens = forward_batch.seq_lens.int()
             else:
@@ -1027,7 +1027,7 @@ class AscendAttnBackend(AttentionBackend):
             self._prepare_flash_mla_metadata(
                 self.forward_metadata, forward_batch.seq_lens
             )
-        elif self.use_paged_mtp:
+        elif use_paged_mtp:
             self._prepare_paged_mtp_metadata(
                 self.forward_metadata, forward_batch.seq_lens
             )
@@ -1311,7 +1311,10 @@ class AscendAttnBackend(AttentionBackend):
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
             metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[:num_tokens]
-        if self.use_quant_flash_attn or self.use_cann_flash_attn:
+        use_paged_mtp = self.uses_paged_mtp(forward_mode)
+        if not use_paged_mtp and (
+            self.use_quant_flash_attn or self.use_cann_flash_attn
+        ):
             # Fix the query width from capture, not the live replay token count.
             if forward_mode.is_draft_extend_v2():
                 metadata.uniform_query_len = out_cache_loc.shape[0] // bs
@@ -1323,7 +1326,7 @@ class AscendAttnBackend(AttentionBackend):
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
         if (
             self.use_flash_mla
-            or self.use_paged_mtp
+            or use_paged_mtp
             or self.use_quant_flash_attn
             or self.use_cann_flash_attn
         ):
@@ -1571,14 +1574,17 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.dcp_block_tables[:bs, dcp_pages:].fill_(0)
         metadata.block_tables[bs:, :].fill_(0)
 
+        use_paged_mtp = self.uses_paged_mtp(forward_mode)
         if (
             self.use_flash_mla
-            or self.use_paged_mtp
+            or use_paged_mtp
             or self.use_quant_flash_attn
             or self.use_cann_flash_attn
         ):
             self.graph_mode = True
-            if self.use_quant_flash_attn:
+            if use_paged_mtp:
+                self._prepare_paged_mtp_metadata(metadata, seq_lens[:bs])
+            elif self.use_quant_flash_attn:
                 self._prepare_quant_flash_attn_metadata(
                     metadata, seq_lens[:bs], forward_mode, spec_info=spec_info
                 )
@@ -1586,10 +1592,8 @@ class AscendAttnBackend(AttentionBackend):
                 self._prepare_cann_flash_attn_metadata(
                     metadata, seq_lens[:bs], forward_mode, spec_info=spec_info
                 )
-            elif self.use_flash_mla:
-                self._prepare_flash_mla_metadata(metadata, seq_lens[:bs])
             else:
-                self._prepare_paged_mtp_metadata(metadata, seq_lens[:bs])
+                self._prepare_flash_mla_metadata(metadata, seq_lens[:bs])
             self.forward_metadata = metadata
             return
 
@@ -1690,6 +1694,11 @@ class AscendAttnBackend(AttentionBackend):
         )
         return attn_out
 
+    def uses_paged_mtp(self, forward_mode: ForwardMode) -> bool:
+        return self.use_paged_mtp and (
+            forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+        )
+
     def _prepare_paged_mtp_metadata(
         self,
         metadata: ForwardMetadata,
@@ -1697,9 +1706,11 @@ class AscendAttnBackend(AttentionBackend):
     ):
         width = self.speculative_num_draft_tokens
         # Preserve input prefixes and captured buffer addresses.
+        if metadata.seq_lens is None:
+            metadata.seq_lens = torch.empty_like(prefix_lens, dtype=torch.int32)
         metadata.seq_lens.copy_(torch.where(prefix_lens > 0, prefix_lens + width, 0))
-        if metadata.paged_mtp_cu_seqlens_q is None:
-            metadata.paged_mtp_cu_seqlens_q = torch.arange(
+        if metadata.cu_seqlens_q is None:
+            metadata.cu_seqlens_q = torch.arange(
                 0,
                 (prefix_lens.numel() + 1) * width,
                 width,
@@ -1723,7 +1734,7 @@ class AscendAttnBackend(AttentionBackend):
                 -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
             ),
             seq_lens=self.forward_metadata.seq_lens[:bs],
-            cu_q_lens=self.forward_metadata.paged_mtp_cu_seqlens_q[: bs + 1],
+            cu_q_lens=self.forward_metadata.cu_seqlens_q[: bs + 1],
             block_tables=self.forward_metadata.block_tables[:bs],
             page_size=self.page_size,
             num_q_heads=layer.tp_q_head_num,
@@ -3599,7 +3610,7 @@ class AscendAttnBackend(AttentionBackend):
         if self.use_flash_mla and forward_batch.forward_mode.is_target_verify():
             return self._forward_flash_mla(q, q_rope, layer, forward_batch)
 
-        if self.use_paged_mtp:
+        if self.uses_paged_mtp(forward_batch.forward_mode):
             return self._forward_paged_mtp(q, layer, forward_batch, sinks)
 
         modelslim_kv_scheme = getattr(layer, "scheme", None)
