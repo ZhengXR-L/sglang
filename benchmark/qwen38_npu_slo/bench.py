@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 OUTPUT = 2048
@@ -64,7 +65,18 @@ class Case:
 
     def post(self, data, path="/generate"):
         req = Request(self.url + path, data, {"Content-Type": "application/json"})
-        return build_opener(ProxyHandler({})).open(req, timeout=900)
+        try:
+            return build_opener(ProxyHandler({})).open(req, timeout=900)
+        except HTTPError as exc:
+            with exc:
+                detail = exc.read(4096).decode("utf-8", errors="replace")
+            body = json.loads(data)
+            raise RuntimeError(
+                f"HTTP {exc.code} {path} case={self.length} "
+                f"rank={body.get('routed_dp_rank')} input={len(body.get('input_ids', []))} "
+                f"max_new_tokens={body.get('sampling_params', {}).get('max_new_tokens')}: "
+                f"{detail or exc.reason}"
+            ) from None
 
     def warmup(self):
         with self.post(b"{}", "/flush_cache?timeout=30") as response:
@@ -272,6 +284,24 @@ def summarize(length, points, confirmed):
     return result
 
 
+def show_limits(url):
+    try:
+        with build_opener(ProxyHandler({})).open(
+            url.rstrip("/") + "/server_info", timeout=15
+        ) as response:
+            info = json.load(response)
+    except (URLError, TimeoutError, ValueError) as exc:
+        print(f"Could not read /server_info: {exc}")
+        return
+    fields = (
+        "context_length",
+        "max_total_num_tokens",
+        "max_req_len",
+        "max_req_input_len",
+    )
+    print("Server limits:", {k: info[k] for k in fields if k in info})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:39761")
@@ -282,6 +312,11 @@ def main():
     parser.add_argument("--cap", type=int, default=96)
     parser.add_argument("--pilot", type=int, default=512)
     parser.add_argument("--grid", nargs="+", type=int)
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Verify prompt/cache handling on both replicas without timing waves",
+    )
     parser.add_argument("--confirm", type=int, choices=[2, 3, 4], default=2)
     args = parser.parse_args()
     if not (1 <= args.cap <= 96 and 2 <= args.pilot <= OUTPUT):
@@ -289,10 +324,16 @@ def main():
     if any(not 1 <= c <= args.cap for c in args.grid or []):
         parser.error("Grid points must be in [1, cap]")
     args.out.mkdir(parents=True, exist_ok=True)
+    show_limits(args.url)
     results = []
     for length in dict.fromkeys(args.lengths):
         case = Case(args.url, length, args.out)
+        print(
+            f"Checking input={length} cached={case.cached} required_total={length + OUTPUT}"
+        )
         case.warmup()
+        if args.check_only:
+            continue
         results.append(search(case, args))
         print("RESULT", json.dumps(results[-1]))
         fields = list(dict.fromkeys(key for row in results for key in row))

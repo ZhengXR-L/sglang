@@ -39,6 +39,9 @@ bash benchmark/qwen38_npu_slo/run.sh
 # 快速检查两个副本和长前缀，仍然输出完整的 2048 tokens
 OUT=/data/q38-check bash benchmark/qwen38_npu_slo/run.sh --lengths 16384 --grid 2
 
+# 仅检查长输入和缓存，预热、探测各输出 1 token，不生成性能成绩
+OUT=/data/q38-long-check bash benchmark/qwen38_npu_slo/run.sh --lengths 65536 131072 --check-only
+
 # 固定总并发列表，适合在吞吐峰值附近加密测点
 OUT=/data/q38-grid bash benchmark/qwen38_npu_slo/run.sh --lengths 2048 4096 --grid 32 48 64 80 88 96 --confirm 3
 
