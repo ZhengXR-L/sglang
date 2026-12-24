@@ -10,6 +10,31 @@ root=$(cd "$here/../.." && pwd)
 IFS=, read -r left right <<< "$CARDS"
 [[ "$left" != "$right" ]] || exit 2
 port=${PORT:-39761}
+check_cards() {
+    local info id idle failed=0
+    if [[ ${SKIP_NPU_CHECK:-0} == 1 ]]; then
+        echo "Skipping automatic NPU check for CARDS=$CARDS" >&2
+        return
+    fi
+    info=$(LC_ALL=C npu-smi info)
+    idle=$(awk 'tolower($0) ~ /no +running +process(es)? +found +in +npu +[0-9]+/ {
+        for (i=1; i<NF; i++) if (tolower($i)=="npu" && $(i+1) ~ /^[0-9]+[.|]?$/) print $(i+1)+0
+    }' <<< "$info")
+    for id in "$left" "$right"; do
+        if ! grep -Fxq "$id" <<< "$idle"; then
+            echo "Cannot confirm NPU $id is idle." >&2
+            failed=1
+        fi
+    done
+    if ((failed)); then
+        printf '%s\n' "$info" >&2
+        echo "Detected idle NPU IDs: ${idle//$'\n'/ }" >&2
+        echo "Check the process table and select two idle visible devices with CARDS." >&2
+        echo "If the output format differs, use SKIP_NPU_CHECK=1 only after verifying both devices are idle." >&2
+        exit 22
+    fi
+}
+check_cards
 out=${OUT:-$PWD/qwen38-results-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$(dirname "$out")"
 mkdir "$out"
@@ -39,15 +64,6 @@ export HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=240
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 STREAMS_PER_DEVICE=32 SGLANG_NUMA_BIND_V2=0
 export SGLANG_ENABLE_SPEC_V2=1 ASCEND_USE_FIA=1 SGLANG_NPU_USE_CANN_FLASH_ATTN=1
 
-check_cards() {
-    local info id
-    info=$(npu-smi info)
-    for id in "$left" "$right"; do
-        grep -Eq "No running processes found in NPU $id([[:space:]]|$)" <<< "$info" ||
-            { echo "NPU $id busy or not visible" >&2; exit 22; }
-    done
-}
-check_cards
 python3 - "$port" "$root" <<'PY' | tee "$out/environment.log"
 import socket, sys
 from pathlib import Path
