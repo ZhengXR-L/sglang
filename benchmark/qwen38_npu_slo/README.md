@@ -1,0 +1,66 @@
+# Qwen3.8-27B-FP8 在 Ascend 950 上的双卡吞吐测试
+
+在 CANN 9.2.0 B069 容器内运行。需要两张空闲 NPU、Python 3.12、aarch64、FP8 模型权重和当前 SGLang 仓库。服务采用两个独立副本（TP1、DP2），每个副本同时处理 Prefill 和 Decode。NEXTN 推测解码使用 3 步、top-k 1、4 个 draft tokens。脚本使用权重自身的 FP8 配置。
+
+## 在容器内运行
+
+在 SGLang 仓库根目录执行。将离线依赖包放在容器可读目录，按实际情况修改路径、卡号和网卡。选择同一 NUMA 节点的两张空闲卡。
+
+```bash
+git switch qwen38
+git pull --ff-only origin qwen38
+npu-smi info
+npu-smi info -t topo
+
+# 将压缩包解到一个新目录
+DEPS=$(mktemp -d)
+tar -xzf /data/qwen38-wheels-b069.tar.gz -C "$DEPS"
+export WHEELS="$DEPS/qwen38-wheels"
+export MODEL=/home/weights/Qwen3.8-27B-FP8
+export CARDS=6,7
+# 可选。按本机 CPU 亲和性和网卡设置，不设置时不指定 NUMA，通信网卡默认 lo
+# export NUMAS="1 1"
+# export IFACE=enp161s0f0
+export OUT=/data/qwen38-slo-$(date +%Y%m%d-%H%M%S)
+bash benchmark/qwen38_npu_slo/run.sh
+```
+
+脚本优先导入当前仓库的 `python/`，记录模块来源和 Git 提交。指定 `WHEELS` 时，先校验 SHA256，再将两个 wheel 离线安装到本次输出目录的 `deps/`。容器内的全局 Python 环境保持不变。若已从另一份 sgl-kernel-npu 仓库构建安装兼容的 kernel，并已安装 meteorjson 3.13，运行前可 `unset WHEELS`。只有 kernel 源码目录时仍需安装编译产物。
+
+服务仅监听 127.0.0.1，默认端口 39761，可设置 `PORT`。每轮启动前检查卡占用，不会抢占已有进程。输出目录必须尚不存在。脚本退出时停止本次启动的服务。启动失败检查 `server.log`，运行时可用 `tail -f "$OUT/bench.log"` 查看进度。
+
+## 选择测试范围
+
+以下命令任选一条，每次运行使用新的 OUT。默认搜索上限为双卡总并发 96，每个副本最多 48 个运行中请求。Decode Graph 捕获 1、2、4、8、12、16、24、32、48。
+
+```bash
+# 快速检查两个副本和长前缀，仍然输出完整的 2048 tokens
+OUT=/data/q38-check bash benchmark/qwen38_npu_slo/run.sh --lengths 16384 --grid 2
+
+# 固定总并发列表，适合在吞吐峰值附近加密测点
+OUT=/data/q38-grid bash benchmark/qwen38_npu_slo/run.sh --lengths 2048 4096 --grid 32 48 64 80 88 96 --confirm 3
+
+# 已经手工启动相同配置的独占服务时，仅运行客户端。它会清空该服务的缓存
+python3 benchmark/qwen38_npu_slo/bench.py --url http://127.0.0.1:39761 --out /data/q38-client
+```
+
+## 负载和验收
+
+| 输入 tokens | 预期命中 tokens | 命中率 |
+|---:|---:|---:|
+| 2048 | 0 | 0% |
+| 4096 | 0 | 0% |
+| 16384 | 14720 | 89.84% |
+| 65536 | 59008 | 90.04% |
+| 131072 | 118016 | 90.04% |
+
+- 使用固定随机种子和范围 [1000, 5096) 的 token ID，结果受输入分布影响。长输入按 128 tokens 分页取整。每种长度清空缓存，两个副本分别预热并验证，正式请求显式轮流指定 DP rank。每轮同时发出 C 条请求，等待整轮完成。这里只统计一批请求的端到端吞吐。
+- 默认用 512 tokens 的短输出估计并发范围，用 `--pilot 2048` 可跳过短测。正式测试固定输出 2048。自动搜索按倍数扩缩再二分，补测较低并发。可用 `--cap` 限制总并发。若 TPOT 随并发不单调，使用 `--grid` 补测。结果仅代表已测点。
+- 单请求 TPOT 为首 token 到末 token 的时间除以 2047。每轮取请求均值，严格小于 20 ms 才合格。每轮单卡吞吐为总输出 token 数除以整轮墙钟耗时，再除以 2。MTP 接受长度取各请求 `spec_accept_length` 的算术平均。
+- 优先复测初测达标的两档高吞吐点，另确认最高达标并发。默认至少两轮，每轮都要达标。最高平均单卡吞吐点为最终结果。平均 TPOT 达标不保证每一条请求达标。输入输出、缓存、首个流式事件或 MTP 校验失败会中止，保留已完成的原始记录。
+
+## 结果文件
+
+- `summary.csv` 每个长度一行。看 `best_c`、`per_card_tok_s`、`tpot_ms`、`worst_wave_tpot_ms`、`accept_length`。另列 `max_confirmed_c` 和对应的 `tok_s_per_card_at_max_c`。没有复测达标点时标为 `NO_CONFIRMED_POINT`。
+- `*-c*-o2048-r*.json` 保存各正式轮次、请求级 TTFT、TPOT、MTP 验证次数、接受长度和缓存命中量。短测文件按实际输出长度区分，不进入汇总。
+- `environment.log`、`server.log`、`bench.log` 和 `model.json` 用于复现和排查。

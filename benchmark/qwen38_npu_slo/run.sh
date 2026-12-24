@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Run inside the B069 container. All output and optional wheels stay outside git.
+set -eo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+: "${MODEL:?Set MODEL to the absolute path of Qwen3.8-27B-FP8}"
+: "${CARDS:?Set CARDS to two free physical NPU IDs, e.g. 6,7}"
+[[ -s "$MODEL/config.json" ]] || { echo "Missing $MODEL/config.json" >&2; exit 1; }
+[[ $CARDS =~ ^[0-9]+,[0-9]+$ ]] || exit 2
+IFS=, read -r left right <<< "$CARDS"
+[[ "$left" != "$right" ]] || exit 2
+port=${PORT:-39761}
+out=${OUT:-$PWD/qwen38-results-$(date +%Y%m%d-%H%M%S)}
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+out=$(cd "$out" && pwd)
+echo "Results: $out"
+
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+for env_file in /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh /usr/local/Ascend/nnal/atb/set_env.sh; do
+    if [[ -f $env_file ]]; then
+        if [[ $env_file == */atb/* ]]; then source "$env_file" --cxx_abi=1
+        else source "$env_file"; fi
+    fi
+done
+unset ASCEND_LAUNCH_BLOCKING
+export PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1
+export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
+if [[ -n "${WHEELS:-}" ]]; then
+    (cd "$WHEELS" && sha256sum -c SHA256SUMS)
+    python3 -m pip install --no-index --no-deps --target "$out/deps" \
+        "$WHEELS"/sgl_kernel_npu-*.whl "$WHEELS"/meteorjson-*.whl
+    export PYTHONPATH="$out/deps:${PYTHONPATH:-}"
+fi
+export PYTHONPATH="$root/python:${PYTHONPATH:-}"
+export ASCEND_RT_VISIBLE_DEVICES=$CARDS
+export GLOO_SOCKET_IFNAME=${IFACE:-lo} HCCL_SOCKET_IFNAME=${IFACE:-lo}
+export HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=240
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 STREAMS_PER_DEVICE=32 SGLANG_NUMA_BIND_V2=0
+export SGLANG_ENABLE_SPEC_V2=1 ASCEND_USE_FIA=1 SGLANG_NPU_USE_CANN_FLASH_ATTN=1
+
+check_cards() {
+    local info id
+    info=$(npu-smi info)
+    for id in "$left" "$right"; do
+        grep -Eq "No running processes found in NPU $id([[:space:]]|$)" <<< "$info" ||
+            { echo "NPU $id busy or not visible" >&2; exit 22; }
+    done
+}
+check_cards
+python3 - "$port" "$root" <<'PY' | tee "$out/environment.log"
+import socket, sys
+from pathlib import Path
+with socket.socket() as probe:
+    probe.bind(("127.0.0.1", int(sys.argv[1])))
+import sglang, meteorjson, torch_npu, sgl_kernel_npu
+from sgl_kernel_npu.operators.attention import flash_attn, flash_attn_metadata
+for mod in (sglang, meteorjson, torch_npu, sgl_kernel_npu):
+    print(mod.__name__, mod.__file__)
+if not Path(sglang.__file__).resolve().is_relative_to(Path(sys.argv[2]) / "python"):
+    raise SystemExit("SGLang did not load from this checkout")
+PY
+git -C "$root" rev-parse HEAD >> "$out/environment.log" || true
+
+numa=()
+if [[ -n "${NUMAS:-}" ]]; then
+    read -ra nodes <<< "$NUMAS"
+    [[ ${#nodes[@]} == 2 ]] || exit 2
+    numa=(--numa-node "${nodes[@]}")
+fi
+server=(python3 -m sglang.launch_server --model-path "$MODEL" --trust-remote-code
+    --host 127.0.0.1 --port "$port" --device npu --attention-backend ascend
+    "${numa[@]}" --tp-size 1 --dp-size 2 --load-balance-method round_robin
+    --dtype bfloat16 --mamba-ssm-dtype bfloat16 --context-length 135168
+    --page-size 128 --hybrid-cache-checkpoints-level 2 --enable-cache-report
+    --stream-interval 1 --incremental-streaming-output --watchdog-timeout 900
+    --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode full
+    --cuda-graph-bs-decode 1 2 4 8 12 16 24 32 48
+    --mem-fraction-static 0.89 --max-running-requests 48 --max-mamba-cache-size 256
+    --chunked-prefill-size 4096 --max-prefill-tokens 16384
+    --speculative-algorithm NEXTN --speculative-num-steps 3
+    --speculative-eagle-topk 1 --speculative-num-draft-tokens 4)
+printf 'CARDS=%s\n' "$CARDS" >> "$out/environment.log"
+printf '%q ' "${server[@]}" >> "$out/environment.log"
+check_cards
+"${server[@]}" >"$out/server.log" 2>&1 &
+pid=$!
+cleanup() {
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+url=http://127.0.0.1:$port
+for ((i=0; i<400; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then tail -60 "$out/server.log"; exit 1; fi
+    if curl -fsS --max-time 3 "$url/model_info" > "$out/model.json" 2>/dev/null; then
+        kill -0 "$pid"
+        python3 "$here/bench.py" "$@" --url "$url" --out "$out" 2>&1 | tee "$out/bench.log"
+        exit 0
+    fi
+    sleep 3
+done
+echo "Server readiness timed out" >&2
+exit 1

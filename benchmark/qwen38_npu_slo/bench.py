@@ -1,0 +1,306 @@
+"""Measure TP1 x DP2 output throughput under a strict per-wave TPOT limit."""
+
+import argparse
+import csv
+import json
+import math
+import random
+import statistics
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.request import ProxyHandler, Request, build_opener
+
+OUTPUT = 2048
+LIMIT = 20.0
+START = {2048: 16, 4096: 16, 16384: 16, 65536: 8, 131072: 4}
+
+
+def tokens(seed, n):
+    rng = random.Random(seed)
+    return [rng.randrange(1000, 5096) for _ in range(n)]
+
+
+def payload(ids, rank, size, stream):
+    return json.dumps(
+        {
+            "input_ids": ids,
+            "routed_dp_rank": rank,
+            "stream": stream,
+            "return_logprob": False,
+            "sampling_params": {
+                "temperature": 0,
+                "max_new_tokens": size,
+                "ignore_eos": True,
+            },
+        },
+        separators=(",", ":"),
+    ).encode()
+
+
+def validate(meta, length, size, cached, rank):
+    for key, expected in (
+        ("prompt_tokens", length),
+        ("completion_tokens", size),
+        ("cached_tokens", cached),
+        ("dp_rank", rank),
+    ):
+        if key == "dp_rank" and meta.get(key) is None:
+            continue
+        if meta.get(key) != expected:
+            raise ValueError(
+                f"DP{rank}: expected {key}={expected}, got {meta.get(key)}"
+            )
+
+
+class Case:
+    def __init__(self, url, length, out):
+        self.url = url.rstrip("/")
+        self.length = length
+        self.cached = round(length * 0.90 / 128) * 128 if length >= 16384 else 0
+        self.prefix = tokens(length, self.cached)
+        self.out = out
+
+    def post(self, data, path="/generate"):
+        req = Request(self.url + path, data, {"Content-Type": "application/json"})
+        return build_opener(ProxyHandler({})).open(req, timeout=900)
+
+    def warmup(self):
+        with self.post(b"{}", "/flush_cache?timeout=30") as response:
+            if b"Cache flushed" not in response.read():
+                raise RuntimeError("Failed to flush the dedicated server cache")
+
+        def warm(ids, rank, size, cached):
+            with self.post(payload(ids, rank, size, False)) as response:
+                meta = json.load(response)["meta_info"]
+            validate(meta, len(ids), size, cached, rank)
+
+        for rank in range(2):
+            if self.cached:
+                warm(self.prefix + [5200], rank, 1, 0)
+                suffix = tokens(self.length + 13, self.length - self.cached - 1)
+                warm(self.prefix + [5300] + suffix, rank, 1, self.cached)
+            else:
+                ids = [5800 + rank] + tokens(self.length + rank, self.length - 1)
+                warm(ids, rank, 16, 0)
+        print(f"Verified both replicas: input={self.length} cached={self.cached}")
+
+    def read(self, data, rank, size, gate):
+        gate.wait(timeout=60)
+        start = time.perf_counter()
+        first = None
+        with self.post(data) as response:
+            for line in response:
+                if not line.startswith(b"data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == b"[DONE]":
+                    break
+                event = json.loads(raw)
+                if event.get("error"):
+                    raise RuntimeError(event["error"])
+                meta = event.get("meta_info") or {}
+                count = meta.get("completion_tokens", 0)
+                if not count:
+                    continue
+                now = time.perf_counter()
+                if first is None:
+                    if count != 1:
+                        raise ValueError(f"First stream event had {count} tokens")
+                    first = now
+                if count == size:
+                    validate(meta, self.length, size, self.cached, rank)
+                    if not (
+                        (meta.get("spec_verify_ct") or 0) > 0
+                        and (meta.get("spec_accept_length") or 0) > 0
+                    ):
+                        raise ValueError("Missing MTP verification or acceptance data")
+                    return dict(
+                        rank=rank,
+                        start=start,
+                        end=now,
+                        ttft_ms=1000 * (first - start),
+                        tpot_ms=1000 * (now - first) / (size - 1),
+                        **{
+                            key: meta[key]
+                            for key in (
+                                "prompt_tokens",
+                                "completion_tokens",
+                                "cached_tokens",
+                                "spec_verify_ct",
+                                "spec_accept_length",
+                            )
+                        },
+                    )
+        raise RuntimeError(f"DP{rank}: incomplete output, expected {size} tokens")
+
+    def wave(self, concurrency, size, repeat):
+        gate = threading.Barrier(concurrency)
+        bodies = []
+        for i in range(concurrency):
+            key = (4 * concurrency + repeat - 1) * 128 + i
+            marker = 6000 + key + (100000 if size != OUTPUT else 0)
+            tail = tokens(self.length * 31 + key, self.length - self.cached - 1)
+            bodies.append(payload(self.prefix + [marker] + tail, i % 2, size, True))
+
+        print(f"Start input={self.length} C={concurrency} output={size} r={repeat}")
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            tasks = [
+                pool.submit(self.read, b, i % 2, size, gate)
+                for i, b in enumerate(bodies)
+            ]
+            rows = [task.result() for task in tasks]
+        wall = max(r["end"] for r in rows) - min(r["start"] for r in rows)
+        row = {
+            "input": self.length,
+            "output": size,
+            "concurrency": concurrency,
+            "repeat": repeat,
+            "hit_pct": 100 * self.cached / self.length,
+            "tpot_ms": statistics.mean(r["tpot_ms"] for r in rows),
+            "p95_ms": sorted(r["tpot_ms"] for r in rows)[
+                math.ceil(0.95 * concurrency) - 1
+            ],
+            "ttft_ms": statistics.mean(r["ttft_ms"] for r in rows),
+            "accept_length": statistics.mean(r["spec_accept_length"] for r in rows),
+            "per_card_tok_s": concurrency * size / wall / 2,
+            "wall_s": wall,
+        }
+        path = self.out / f"{self.length}-c{concurrency}-o{size}-r{repeat}.json"
+        with path.open("x") as f:
+            json.dump(dict(row, requests=rows), f, indent=2)
+        print(json.dumps(row))
+        return row
+
+
+def search(case, args):
+    measured = {}
+
+    def test(c, size):
+        rows = measured.setdefault((c, size), [])
+        if not rows:
+            rows.append(case.wave(c, size, 1))
+        return all(r["tpot_ms"] < LIMIT for r in rows)
+
+    def bracket(c, size, factor):
+        low, high = 0, args.cap + 1
+        while True:
+            if test(c, size):
+                low = c
+                if low == args.cap or high <= args.cap:
+                    break
+                c = min(args.cap, max(c + 2, int(c * factor)))
+            else:
+                high = c
+                if low or c == 1:
+                    break
+                c = max(1, min(c - 2, int(c / factor)))
+        while high - low > max(2, high // 12):
+            mid = (high + low) // 2
+            if mid > low + 1:
+                mid -= mid % 2
+            if test(mid, size):
+                low = mid
+            else:
+                high = mid
+        return low
+
+    if args.grid:
+        for c in sorted(set(args.grid)):
+            test(c, OUTPUT)
+    else:
+        start = min(args.cap, START[case.length])
+        if args.pilot < OUTPUT:
+            start = bracket(start, args.pilot, 2) or 2
+            start = min(args.cap, max(2, start))
+        low = bracket(start, OUTPUT, 1.35)
+        # A lower concurrency can have better throughput despite a lower batch size.
+        for c in (low * 3 // 4, low // 2):
+            if c > 0:
+                test(max(1, c - c % 2), OUTPUT)
+
+    points = {c: rows for (c, size), rows in measured.items() if size == OUTPUT}
+    passing = [c for c in points if test(c, OUTPUT)]
+    order = sorted(passing, key=lambda c: points[c][0]["per_card_tok_s"], reverse=True)
+    # Confirm the fastest candidates, and separately check the highest concurrency.
+    confirmed = set()
+    for seq, count in ((order, 2), (sorted(passing, reverse=True), 1)):
+        for c in seq:
+            rows = points[c]
+            while len(rows) < args.confirm and test(c, OUTPUT):
+                rows.append(case.wave(c, OUTPUT, len(rows) + 1))
+            if test(c, OUTPUT):
+                confirmed.add(c)
+                count -= 1
+                if count == 0:
+                    break
+    return summarize(case.length, points, confirmed)
+
+
+def summarize(length, points, confirmed):
+    def avg(c, key):
+        return statistics.mean(r[key] for r in points[c])
+
+    result = {
+        "input": length,
+        "status": "NO_CONFIRMED_POINT",
+        "max_confirmed_c": None,
+        "tested_c": " ".join(map(str, sorted(points))),
+    }
+    if not confirmed:
+        return result
+    best = max(confirmed, key=lambda c: avg(c, "per_card_tok_s"))
+    peak_c = max(confirmed)
+    result.update(
+        status="PASS",
+        max_confirmed_c=peak_c,
+        tok_s_per_card_at_max_c=avg(peak_c, "per_card_tok_s"),
+        best_c=best,
+        repeats=len(points[best]),
+        worst_wave_tpot_ms=max(r["tpot_ms"] for r in points[best]),
+    )
+    for key in (
+        "output",
+        "hit_pct",
+        "tpot_ms",
+        "ttft_ms",
+        "accept_length",
+        "per_card_tok_s",
+    ):
+        result[key] = avg(best, key)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://127.0.0.1:39761")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--lengths", nargs="+", type=int, choices=START, default=list(START)
+    )
+    parser.add_argument("--cap", type=int, default=96)
+    parser.add_argument("--pilot", type=int, default=512)
+    parser.add_argument("--grid", nargs="+", type=int)
+    parser.add_argument("--confirm", type=int, choices=[2, 3, 4], default=2)
+    args = parser.parse_args()
+    if not (1 <= args.cap <= 96 and 2 <= args.pilot <= OUTPUT):
+        parser.error("Require 1 <= cap <= 96 and 2 <= pilot <= 2048")
+    if any(not 1 <= c <= args.cap for c in args.grid or []):
+        parser.error("Grid points must be in [1, cap]")
+    args.out.mkdir(parents=True, exist_ok=True)
+    results = []
+    for length in dict.fromkeys(args.lengths):
+        case = Case(args.url, length, args.out)
+        case.warmup()
+        results.append(search(case, args))
+        print("RESULT", json.dumps(results[-1]))
+        fields = list(dict.fromkeys(key for row in results for key in row))
+        with (args.out / "summary.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(results)
+
+
+if __name__ == "__main__":
+    main()
