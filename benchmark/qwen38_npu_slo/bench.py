@@ -189,17 +189,36 @@ class Case:
 
 def search(case, args):
     measured = {}
+    used = 0
+    reserve = args.confirm - 1
+    pilot_limit = min(args.max_waves // 3, args.max_waves - args.confirm)
+    search_limit = args.max_waves - reserve
+
+    def run(c, size, repeat):
+        nonlocal used
+        used += 1
+        print(f"Wave {used}/{args.max_waves} for input={case.length}")
+        return case.wave(c, size, repeat)
 
     def test(c, size):
-        rows = measured.setdefault((c, size), [])
+        nonlocal search_limit
+        rows = measured.get((c, size))
         if not rows:
-            rows.append(case.wave(c, size, 1))
+            if used >= (search_limit if size == OUTPUT else pilot_limit):
+                return None
+            rows = measured[c, size] = [run(c, size, 1)]
+            # Keep room for a second candidate if the fastest fails confirmation.
+            if size == OUTPUT and not args.grid and rows[0]["tpot_ms"] < LIMIT:
+                search_limit = args.max_waves - 2 * reserve
         return all(r["tpot_ms"] < LIMIT for r in rows)
 
     def bracket(c, size, factor):
         low, high = 0, args.cap + 1
         while True:
-            if test(c, size):
+            passed = test(c, size)
+            if passed is None:
+                return low or (c if size != OUTPUT else 0)
+            if passed:
                 low = c
                 if low == args.cap or high <= args.cap:
                     break
@@ -213,7 +232,10 @@ def search(case, args):
             mid = (high + low) // 2
             if mid > low + 1:
                 mid -= mid % 2
-            if test(mid, size):
+            passed = test(mid, size)
+            if passed is None:
+                break
+            if passed:
                 low = mid
             else:
                 high = mid
@@ -242,13 +264,17 @@ def search(case, args):
         for c in seq:
             rows = points[c]
             while len(rows) < args.confirm and test(c, OUTPUT):
-                rows.append(case.wave(c, OUTPUT, len(rows) + 1))
-            if test(c, OUTPUT):
+                if used >= args.max_waves:
+                    break
+                rows.append(run(c, OUTPUT, len(rows) + 1))
+            if len(rows) >= args.confirm and test(c, OUTPUT):
                 confirmed.add(c)
                 count -= 1
                 if count == 0:
                     break
-    return summarize(case.length, points, confirmed)
+    result = summarize(case.length, points, confirmed)
+    result.update(waves=used, max_waves=args.max_waves)
+    return result
 
 
 def summarize(length, points, confirmed):
@@ -316,6 +342,12 @@ def main():
         "--lengths", nargs="+", type=int, choices=START, default=list(START)
     )
     parser.add_argument("--cap", type=int, default=96)
+    parser.add_argument(
+        "--max-waves",
+        type=int,
+        default=10,
+        help="Maximum timed waves per input length, including pilots and repeats (default: 10)",
+    )
     parser.add_argument("--pilot", type=int, default=512)
     parser.add_argument("--grid", nargs="+", type=int)
     parser.add_argument(
@@ -325,6 +357,12 @@ def main():
     )
     parser.add_argument("--confirm", type=int, choices=[2, 3, 4], default=2)
     args = parser.parse_args()
+    if args.max_waves < args.confirm:
+        parser.error("--max-waves must be at least --confirm")
+    if args.grid and len(set(args.grid)) + args.confirm - 1 > args.max_waves:
+        parser.error(
+            "Increase --max-waves to fit the grid and confirm at least one point"
+        )
     if not (1 <= args.cap <= 96 and 2 <= args.pilot <= OUTPUT):
         parser.error("Require 1 <= cap <= 96 and 2 <= pilot <= 2048")
     if any(not 1 <= c <= args.cap for c in args.grid or []):
