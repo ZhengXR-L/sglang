@@ -49,6 +49,15 @@ OUT=/data/q38-grid bash benchmark/qwen38_npu_slo/run.sh --lengths 2048 4096 --gr
 python3 benchmark/qwen38_npu_slo/bench.py --url http://127.0.0.1:39761 --out /data/q38-client
 ```
 
+## 关闭 MTP 做对照
+
+保留相同的环境变量，换一个新输出目录。默认开启三步 MTP。`--no-mtp` 同时关闭服务端推测解码和客户端对 MTP 数据的要求。单独运行 `bench.py` 测无 MTP 服务时也要传此参数。关闭后接受长度在 JSON 中为 `null`，在 CSV 中留空。
+
+```bash
+export OUT="$PWD/../qwen38-no-mtp-$(date +%Y%m%d-%H%M%S)"
+bash benchmark/qwen38_npu_slo/run.sh --no-mtp
+```
+
 ## 负载和验收
 
 | 输入 tokens | 预期命中 tokens | 命中率 |

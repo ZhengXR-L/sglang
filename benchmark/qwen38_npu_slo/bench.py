@@ -56,7 +56,8 @@ def validate(meta, length, size, cached, rank):
 
 
 class Case:
-    def __init__(self, url, length, out):
+    def __init__(self, url, length, out, *, mtp=True):
+        self.mtp = mtp
         self.url = url.rstrip("/")
         self.length = length
         self.cached = round(length * 0.90 / 128) * 128 if length >= 16384 else 0
@@ -123,27 +124,23 @@ class Case:
                     first = now
                 if count == size:
                     validate(meta, self.length, size, self.cached, rank)
-                    if not (
-                        (meta.get("spec_verify_ct") or 0) > 0
-                        and (meta.get("spec_accept_length") or 0) > 0
-                    ):
+                    verifies = meta.get("spec_verify_ct") or 0
+                    accepted = meta.get("spec_accept_length") or 0
+                    if self.mtp and not (verifies > 0 and accepted > 0):
                         raise ValueError("Missing MTP verification or acceptance data")
+                    if not self.mtp and (verifies or accepted):
+                        raise ValueError("Received speculative metrics with --no-mtp")
                     return dict(
                         rank=rank,
                         start=start,
                         end=now,
                         ttft_ms=1000 * (first - start),
                         tpot_ms=1000 * (now - first) / (size - 1),
-                        **{
-                            key: meta[key]
-                            for key in (
-                                "prompt_tokens",
-                                "completion_tokens",
-                                "cached_tokens",
-                                "spec_verify_ct",
-                                "spec_accept_length",
-                            )
-                        },
+                        prompt_tokens=meta["prompt_tokens"],
+                        completion_tokens=meta["completion_tokens"],
+                        cached_tokens=meta["cached_tokens"],
+                        spec_verify_ct=verifies if self.mtp else None,
+                        spec_accept_length=accepted if self.mtp else None,
                     )
         raise RuntimeError(f"DP{rank}: incomplete output, expected {size} tokens")
 
@@ -175,7 +172,11 @@ class Case:
                 math.ceil(0.95 * concurrency) - 1
             ],
             "ttft_ms": statistics.mean(r["ttft_ms"] for r in rows),
-            "accept_length": statistics.mean(r["spec_accept_length"] for r in rows),
+            "accept_length": (
+                statistics.mean(r["spec_accept_length"] for r in rows)
+                if self.mtp
+                else None
+            ),
             "per_card_tok_s": concurrency * size / wall / 2,
             "wall_s": wall,
         }
@@ -252,6 +253,8 @@ def search(case, args):
 
 def summarize(length, points, confirmed):
     def avg(c, key):
+        if key == "accept_length" and points[c][0][key] is None:
+            return None
         return statistics.mean(r[key] for r in points[c])
 
     result = {
@@ -303,7 +306,10 @@ def show_limits(url):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--no-mtp", action="store_true", help="Benchmark a server without MTP"
+    )
     parser.add_argument("--url", default="http://127.0.0.1:39761")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
@@ -327,7 +333,7 @@ def main():
     show_limits(args.url)
     results = []
     for length in dict.fromkeys(args.lengths):
-        case = Case(args.url, length, args.out)
+        case = Case(args.url, length, args.out, mtp=not args.no_mtp)
         print(
             f"Checking input={length} cached={case.cached} required_total={length + OUTPUT}"
         )

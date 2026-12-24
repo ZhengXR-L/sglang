@@ -93,9 +93,16 @@ server=(python3 -m sglang.launch_server --model-path "$MODEL" --trust-remote-cod
     --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode full
     --cuda-graph-bs-decode 1 2 4 8 12 16 24 32 48
     --mem-fraction-static 0.89 --max-running-requests 48 --max-mamba-cache-size 256
-    --chunked-prefill-size 4096 --max-prefill-tokens 16384
-    --speculative-algorithm NEXTN --speculative-num-steps 3
-    --speculative-eagle-topk 1 --speculative-num-draft-tokens 4)
+    --chunked-prefill-size 4096 --max-prefill-tokens 16384)
+mtp=on
+for arg in "$@"; do
+    if [[ $arg == --no-mtp ]]; then mtp=off; fi
+done
+if [[ $mtp == on ]]; then
+    server+=(--speculative-algorithm NEXTN --speculative-num-steps 3
+        --speculative-eagle-topk 1 --speculative-num-draft-tokens 4)
+fi
+echo "MTP=$mtp" | tee -a "$out/environment.log"
 printf 'CARDS=%s\n' "$CARDS" >> "$out/environment.log"
 printf '%q ' "${server[@]}" >> "$out/environment.log"
 check_cards
