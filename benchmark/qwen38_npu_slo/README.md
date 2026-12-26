@@ -78,7 +78,7 @@ python3 benchmark/qwen38_npu_slo/bench.py --url http://127.0.0.1:39761 --out /da
 | aime26 | AIME 2026 | sgl-eval 自带 30 道题 |
 | mmmu_pro | MMMU-Pro 图文标准版，10 选项 | MMMU/MMMU_Pro 的 standard (10 options)，test |
 
-在容器 Python 环境中检查依赖，缺失时建议用继承系统包的独立虚拟环境。原来的两个 NPU wheel 不包含精度评测依赖。首次运行需要能访问数据源，GPQA 如有访问限制请预先登录获授权的账户。
+在容器 Python 环境中检查依赖，缺失时建议用继承系统包的独立虚拟环境。原来的两个 NPU wheel 不包含精度评测依赖。未使用离线包时，首次运行需要能访问数据源，GPQA 如有访问限制请预先登录获授权的账户。
 
 ```bash
 python3 -m venv --system-site-packages /tmp/q38-eval
@@ -91,7 +91,29 @@ export OUT=/mnt/share/lzx/workspace/q38-accuracy-$(date +%Y%m%d-%H%M%S)
 bash benchmark/qwen38_npu_slo/run.sh --accuracy
 ```
 
-离线容器可在相同架构和 Python 版本的联网环境用 `python3 -m pip download 'sgl-eval==0.1.3' -d /data/eval-wheels` 准备依赖，离线用 `python3 -m pip install --no-index --find-links /data/eval-wheels 'sgl-eval==0.1.3'`。提前在授权环境用同版本加载数据，保留 GPQA 的 `~/.cache/sgl_eval/gpqa/` 整个目录（含校验标记）和对应的 Hugging Face datasets、hub 数据缓存。按数据许可在目标机相同目录恢复，勿复制登录令牌。设 `HF_HUB_OFFLINE=1` 后先做每集一题的检查。服务端始终离线，评测客户端沿用外部离线设置。
+### 使用离线数据包
+
+将 `qwen38-datasets.tar.gz` 传到容器（无需提交到 Git）。需要 Python 3.12、`sgl-eval==0.1.3` 及其依赖，包括 PyArrow 和 Pillow。以下示例使用已安装好依赖的虚拟环境。首次部署建议用 `--check-data` 检查全量数据，无需启动 NPU 服务。
+
+```bash
+cd /mnt/share/lzx/workspace/sglang
+source /tmp/q38-eval/bin/activate
+tar -xzf ../qwen38-datasets.tar.gz -C ..
+export DATASET_DIR=/mnt/share/lzx/workspace/qwen38-datasets
+(cd "$DATASET_DIR" && sha256sum -c SHA256SUMS)
+python3 benchmark/qwen38_npu_slo/accuracy.py --check-data
+export MODEL=/mnt/share/weight/Qwen3.8-27B
+export WHEELS=/mnt/share/lzx/workspace/qwen38-wheels
+export CARDS=6,7 PORT=39762 MAMBA_CACHE_SIZE=128
+export OUT=/mnt/share/lzx/workspace/q38-offline-$(date +%Y%m%d-%H%M%S)
+bash benchmark/qwen38_npu_slo/run.sh --accuracy
+```
+
+目录中需有 SHA256SUMS、gpqa_diamond.csv（198 题）、aime26.jsonl（30 题）、mmmu0.parquet 和 mmmu1.parquet（共 1730 题，内嵌图片）。GPQA 使用评测包的种子 42 打乱选项，MMMU-Pro 按原题引用顺序加载图片。请勿公开上传测试样本或预测明细。
+
+设置 `DATASET_DIR` 或传入 `--data-dir 路径` 后只读取本地数据，缺文件、校验失败或解码错误时中止。每次启动前校验选中数据文件的 SHA-256 并试读每集首题。只测子集时无需其他数据文件。未指定路径时仍使用 sgl-eval 默认加载器。
+
+离线安装 Python 依赖时，可在相同架构和 Python 版本的联网环境用 `python3 -m pip download 'sgl-eval==0.1.3' -d /data/eval-wheels` 准备依赖，离线用 `python3 -m pip install --no-index --find-links /data/eval-wheels 'sgl-eval==0.1.3'`。
 
 - 默认按表中顺序全量评测，单次生成，温度 0，开启思考，服务使用 qwen3 推理解析器。可追加 `--datasets gpqa aime26` 选择子集，`--threads 4` 控制并行数，`--max-tokens 32768` 控制单题输出上限，`--limit 2` 限制每集题数。小样本只用于检查流程。精度模式不使用吞吐搜索参数。
 - 每个数据集结束后更新 `$OUT/accuracy.csv`。accuracy、invalid_rate、truncated_rate 取值 0～1，分别为得分、答案无法提取比例和达到输出上限的比例。检查实际题数和截断率，必要时增加输出上限重测。每个数据集有独立的 metrics.json 和预测明细。请求错误或评测中断会返回非零退出码，保留已完成的数据。没有设置模型达标阈值。

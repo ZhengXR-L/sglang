@@ -3,6 +3,8 @@
 import argparse
 import csv
 import json
+import os
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.request import urlopen
@@ -39,15 +41,32 @@ def main():
     parser.add_argument("--max-tokens", type=positive, default=32768)
     parser.add_argument("--url", default="http://127.0.0.1:39761")
     parser.add_argument("--model", default="Qwen3.8-27B")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--data-dir", type=Path, default=os.getenv("DATASET_DIR") or None
+    )
+    parser.add_argument("--check-data", action="store_true")
     parser.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    datasets = list(dict.fromkeys(args.datasets))
+    if args.check_data and not args.data_dir:
+        parser.error("--check-data requires DATASET_DIR or --data-dir")
+    if not args.check_data and not args.out:
+        parser.error("--out is required for evaluation")
+    if args.data_dir:
+        os.environ.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+        from offline_data import load_offline, verify_bundle
+
+        print(f"Offline dataset directory: {args.data_dir}", flush=True)
+        verify_bundle(args.data_dir, datasets, full=args.check_data)
+        if args.check_data:
+            return
 
     from sgl_eval.registry import get
 
     from sglang.test.sgl_eval_utils import run_sgl_eval
 
-    datasets = list(dict.fromkeys(args.datasets))
     for name in datasets:
         get(name)
     if args.preflight:
@@ -62,6 +81,11 @@ def main():
             metrics = run_sgl_eval(
                 SimpleNamespace(
                     eval_name=name,
+                    load_examples=(
+                        partial(load_offline, args.data_dir, name)
+                        if args.data_dir
+                        else None
+                    ),
                     base_url=args.url,
                     model=args.model,
                     num_examples=args.limit,

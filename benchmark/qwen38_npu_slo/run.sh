@@ -31,6 +31,9 @@ while (( $# )); do
 done
 
 if [[ $accuracy == on ]]; then
+    if [[ -n ${DATASET_DIR:-} ]]; then
+        export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+    fi
     if [[ $mtp != on ]]; then
         echo "Accuracy requires MXFP4 with three-step MTP; remove --no-mtp" >&2
         exit 2

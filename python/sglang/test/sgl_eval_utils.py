@@ -176,7 +176,7 @@ def run_sgl_eval(args, *, prompt_yaml: Path | None = None):
             num_examples=getattr(args, "num_examples", None),
             num_threads=getattr(args, "num_threads", None) or spec.default_num_threads,
             predictions_writer=writer,
-            load_examples=None,
+            load_examples=getattr(args, "load_examples", None),
             **prompt_kwargs,
         )
     finally:
