@@ -128,6 +128,19 @@ export OUT=/mnt/share/lzx/workspace/q38-accuracy-$(date +%Y%m%d-%H%M%S)
 bash benchmark/qwen38_npu_slo/run.sh --accuracy
 ```
 
+### 定向复测 AIME 2026
+
+保留上文设置的模型、卡号和依赖。使用 sgl-eval 内置 AIME 时可先 `unset DATASET_DIR`，无需联网。每次复测使用新输出目录。
+
+```bash
+export OUT=/mnt/share/lzx/workspace/q38-aime-retry-$(date +%Y%m%d-%H%M%S)
+bash benchmark/qwen38_npu_slo/run.sh --accuracy --datasets aime26 \
+    --max-tokens 131072 --threads 4 --temperature 0 --repetition-penalty 1.08 \
+    --example-ids aime26-6 aime26-14 aime26-16 aime26-23
+```
+
+`--example-ids` 使用逐题预测文件中的原始 ID，一次指定一个数据集，不能与 `--limit` 同用。未知或重复 ID 在启动前报错。默认温度为 0，默认不覆盖服务端重复惩罚。定向复测结果只代表所选题目。删除整段 `--example-ids` 参数并换新 OUT 后重新全量评估。
+
 ### 使用离线数据包
 
 将 `qwen38-datasets.tar.gz` 传到容器（无需提交到 Git）。需要 Python 3.12、`sgl-eval==0.1.3` 及其依赖，包括 PyArrow 和 Pillow。以下示例使用已安装好依赖的虚拟环境。首次部署建议用 `--check-data` 检查全量数据，无需启动 NPU 服务。

@@ -19,6 +19,37 @@ def positive(value):
     return number
 
 
+def selected_examples(name, ids, data_dir):
+    if data_dir:
+        from offline_data import examples
+
+        source = examples(data_dir, name)
+    elif name == "aime26":
+        from sgl_eval.evals._loader import load_bundled
+
+        source = load_bundled(name)(None)
+    elif name == "gpqa":
+        from sgl_eval.evals._loader import load_via_prepare
+
+        source = load_via_prepare(name, ["diamond"], {"random_seed": 42})(None)
+    else:
+        from sgl_eval.evals._mmmu_pro import load_mmmu_pro
+
+        source = load_mmmu_pro()
+
+    wanted = set(ids)
+    found = {}
+    for example in source:
+        if example.id in wanted:
+            found[example.id] = example
+            if len(found) == len(wanted):
+                break
+    missing = wanted.difference(found)
+    if missing:
+        raise SystemExit(f"Unknown {name} IDs: {sorted(missing)}")
+    return [found[key] for key in ids]
+
+
 def check_server(url):
     base = url.rstrip("/").removesuffix("/v1")
     with urlopen(f"{base}/server_info", timeout=30) as response:
@@ -35,8 +66,12 @@ def check_server(url):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--datasets", nargs="+", choices=DATASETS, default=DATASETS)
-    parser.add_argument("--limit", type=positive, help="Examples per dataset")
+    parser.add_argument("--datasets", nargs="+", choices=DATASETS)
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--limit", type=positive, help="Examples per dataset")
+    subset.add_argument("--example-ids", nargs="+", help="Exact IDs from one dataset")
+    parser.add_argument("--repetition-penalty", type=float, default=None)
+    parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--threads", type=positive, default=4)
     parser.add_argument("--max-tokens", type=positive, default=32768)
     parser.add_argument("--url", default="http://127.0.0.1:39761")
@@ -49,7 +84,20 @@ def main():
     parser.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    datasets = list(dict.fromkeys(args.datasets))
+    datasets = list(dict.fromkeys(args.datasets or DATASETS))
+    if args.repetition_penalty is not None and not 0 < args.repetition_penalty <= 2:
+        parser.error("--repetition-penalty must be in (0, 2]")
+    if not 0 <= args.temperature <= 2:
+        parser.error("--temperature must be in [0, 2]")
+    if args.example_ids:
+        if args.datasets is None and all(
+            key.startswith("aime26-") for key in args.example_ids
+        ):
+            datasets = ["aime26"]
+        if len(datasets) != 1 or args.check_data:
+            parser.error("Use --example-ids with one --datasets value for evaluation")
+        if len(set(args.example_ids)) != len(args.example_ids):
+            parser.error("Duplicate --example-ids")
     if args.check_data and not args.data_dir:
         parser.error("--check-data requires DATASET_DIR or --data-dir")
     if not args.check_data and not args.out:
@@ -69,6 +117,14 @@ def main():
 
     for name in datasets:
         get(name)
+    loader = None
+    if args.example_ids:
+        selected = selected_examples(datasets[0], args.example_ids, args.data_dir)
+        print("Selected IDs:", ", ".join(args.example_ids), flush=True)
+
+        def loader(num_examples):
+            return selected
+
     if args.preflight:
         return
 
@@ -78,20 +134,19 @@ def main():
         writer = None
         for name in datasets:
             print(f"Evaluating {name}", flush=True)
+            if args.data_dir and not args.example_ids:
+                loader = partial(load_offline, args.data_dir, name)
             metrics = run_sgl_eval(
                 SimpleNamespace(
                     eval_name=name,
-                    load_examples=(
-                        partial(load_offline, args.data_dir, name)
-                        if args.data_dir
-                        else None
-                    ),
+                    load_examples=loader,
                     base_url=args.url,
                     model=args.model,
                     num_examples=args.limit,
                     num_threads=args.threads,
                     max_tokens=args.max_tokens,
-                    temperature=0.0,
+                    temperature=args.temperature,
+                    repetition_penalty=args.repetition_penalty,
                     repeat=1,
                     thinking_mode="qwen-3",
                     sgl_eval_out_dir=args.out,
@@ -102,6 +157,9 @@ def main():
             row = {
                 "dataset": name,
                 "examples": report["num_examples"],
+                "example_ids": " ".join(args.example_ids or []),
+                "temperature": args.temperature,
+                "repetition_penalty": args.repetition_penalty,
                 "accuracy": metrics["accuracy"],
                 "invalid_rate": metrics["invalid"],
                 "truncated_rate": metrics.get("truncated_rate"),

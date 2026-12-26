@@ -144,7 +144,7 @@ def run_sgl_eval(args, *, prompt_yaml: Path | None = None):
             **(default_gen.chat_template_kwargs or {}),
             **chat_kwargs,
         }
-    for key in ("top_k", "presence_penalty"):
+    for key in ("top_k", "presence_penalty", "repetition_penalty"):
         value = getattr(args, key, None)
         if value is not None:
             overrides.setdefault("extra_body", {})[key] = value
