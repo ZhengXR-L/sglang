@@ -13,10 +13,12 @@ port=${PORT:-39761}
 quant=auto
 mtp=on
 accuracy=off
+vision=off
 bench_args=()
 while (( $# )); do
     case "$1" in
         --accuracy) accuracy=on; shift ;;
+        --vision) vision=on; shift ;;
         --quantization)
             if [[ ${2:-} != mxfp4 ]]; then
                 echo "Expected --quantization mxfp4, or omit for checkpoint defaults" >&2
@@ -29,6 +31,11 @@ while (( $# )); do
         *) bench_args+=("$1"); shift ;;
     esac
 done
+
+if [[ $vision == on && $accuracy == on ]]; then
+    echo "--vision and --accuracy are separate modes" >&2
+    exit 2
+fi
 
 if [[ $accuracy == on ]]; then
     if [[ -n ${DATASET_DIR:-} ]]; then
@@ -166,7 +173,11 @@ if [[ $accuracy == on ]]; then
     "${client[@]}" "${bench_args[@]}" --out "$out" --preflight
     log=accuracy
 else
-    client=(python3 "$here/bench.py")
+    if [[ $vision == on ]]; then
+        client=(python3 "$here/vision.py")
+    else
+        client=(python3 "$here/bench.py")
+    fi
     if [[ $mtp == off ]]; then bench_args+=(--no-mtp); fi
     "${client[@]}" "${bench_args[@]}" --out "$out" --validate-only
     log=bench

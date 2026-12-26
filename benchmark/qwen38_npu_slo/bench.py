@@ -79,10 +79,13 @@ class Case:
                 f"{detail or exc.reason}"
             ) from None
 
-    def warmup(self):
+    def flush(self):
         with self.post(b"{}", "/flush_cache?timeout=30") as response:
             if b"Cache flushed" not in response.read():
                 raise RuntimeError("Failed to flush the dedicated server cache")
+
+    def warmup(self):
+        self.flush()
 
         def warm(ids, rank, size, cached):
             with self.post(payload(ids, rank, size, False)) as response:
@@ -98,6 +101,10 @@ class Case:
                 ids = [5800 + rank] + tokens(self.length + rank, self.length - 1)
                 warm(ids, rank, 16, 0)
         print(f"Verified both replicas: input={self.length} cached={self.cached}")
+
+    def validate_response(self, meta, size, rank):
+        validate(meta, self.length, size, self.cached, rank)
+        return {}
 
     def read(self, data, rank, size, gate):
         gate.wait(timeout=60)
@@ -123,7 +130,7 @@ class Case:
                         raise ValueError(f"First stream event had {count} tokens")
                     first = now
                 if count == size:
-                    validate(meta, self.length, size, self.cached, rank)
+                    extra = self.validate_response(meta, size, rank)
                     verifies = meta.get("spec_verify_ct") or 0
                     accepted = meta.get("spec_accept_length") or 0
                     if self.mtp and not (verifies > 0 and accepted > 0):
@@ -132,6 +139,7 @@ class Case:
                         raise ValueError("Received speculative metrics with --no-mtp")
                     return dict(
                         rank=rank,
+                        **extra,
                         start=start,
                         end=now,
                         ttft_ms=1000 * (first - start),
@@ -144,8 +152,7 @@ class Case:
                     )
         raise RuntimeError(f"DP{rank}: incomplete output, expected {size} tokens")
 
-    def wave(self, concurrency, size, repeat):
-        gate = threading.Barrier(concurrency)
+    def bodies(self, concurrency, size, repeat):
         bodies = []
         for i in range(concurrency):
             key = (4 * concurrency + repeat - 1) * 128 + i
@@ -153,6 +160,11 @@ class Case:
             tail = tokens(self.length * 31 + key, self.length - self.cached - 1)
             bodies.append(payload(self.prefix + [marker] + tail, i % 2, size, True))
 
+        return bodies
+
+    def wave(self, concurrency, size, repeat):
+        bodies = self.bodies(concurrency, size, repeat)
+        gate = threading.Barrier(concurrency)
         print(f"Start input={self.length} C={concurrency} output={size} r={repeat}")
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             tasks = [

@@ -48,6 +48,25 @@ bash benchmark/qwen38_npu_slo/run.sh
 
 如果出现 `Cannot confirm NPU ... is idle`，请检查打印的进程表。卡被占用时换两张空闲卡，卡不可见时检查容器的设备映射。仅当驱动输出格式不兼容且已人工确认两张卡都可见、空闲时，才使用 `SKIP_NPU_CHECK=1 bash benchmark/qwen38_npu_slo/run.sh`。若上次运行已创建输出目录，重新设置 `OUT`。
 
+## 图文 10K 输入、300 输出的最大达标并发
+
+沿用上方环境设置和含视觉权重的 Qwen3.8-27B 原始模型，客户端需要 Pillow。以下命令分别用于搜索和独立复核。每次运行使用新目录。
+
+```bash
+export OUT=/mnt/share/lzx/workspace/q38-vision-$(date +%Y%m%d-%H%M%S)
+bash benchmark/qwen38_npu_slo/run.sh --quantization mxfp4 --vision --max-waves 10
+
+# 示例：只复核双卡总并发 4，固定三轮
+export OUT=/mnt/share/lzx/workspace/q38-fixed-$(date +%Y%m%d-%H%M%S)
+bash benchmark/qwen38_npu_slo/run.sh --quantization mxfp4 --vision --fixed 4
+```
+
+- 每请求一张独立生成的 1024×1024 RGB JPEG（质量 85）和固定种子的随机字母文本，直接使用 Qwen 视觉占位符。客户端先用服务端实际计数校准文本量，再分别预热两个副本。可用 `--check-only` 只做校准和预热。
+- 每条计时请求均须满足 `prompt_tokens=10240`（含图片和特殊标记）、`image_tokens` 为正且与校准一致、`completion_tokens=300`、`cached_tokens=0`。异常会中止。图片生成、JPEG 编码和组包在计时前完成，TTFT 从发送请求前到收到首 token，涵盖本机 HTTP 传输及服务端图像处理。
+- 双卡总并发从 1 倍增，再二分缩小边界。每轮同时发出 C 条请求，等待全部完成。每轮都要求请求平均 TTFT 严格小于 1000 ms，且平均 TPOT 严格小于 20 ms。搜索后用独立的连续三轮确认，失败且预算足够时降低并发重试。固定并发模式只运行三轮，验证同样的双阈值。
+- 默认 `--cap 96`、`--max-waves 10`。预算含搜索和确认，不含预热。若预算不足、性能不单调或达到上限，结果仅代表已确认的最大值。扩大预算或用 `--fixed` 补测边界。与纯文本的 `--grid`、`--accept`、`--lengths` 等选项分开使用。
+- 查看 `summary.csv` 的 `max_confirmed_c`、`worst_wave_ttft_ms`、`worst_wave_tpot_ms` 和三轮平均单卡吞吐。无通过点时输出 `NO_CONFIRMED_POINT` 并返回 1。逐轮结果在 `waves.csv`，各轮 JSON 保存请求级时延和图片 token 数。合成负载只用于性能测试。
+
 ## 固定并发三轮验收
 
 使用 `--accept 输入长度 双卡总并发 单卡吞吐基线`，每个输入长度指定一次。基线单位为 tokens/s/卡，支持小数。沿用上方的 MODEL、CARDS 和依赖配置，每次运行设置新 OUT。以下为 650 上的 MXFP4 命令示例，400 和 180 仅演示写法，请替换为约定的验收基线。
