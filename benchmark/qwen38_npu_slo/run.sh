@@ -14,10 +14,13 @@ quant=auto
 mtp=on
 accuracy=off
 vision=off
+tp2=off
+chunk=${CHUNKED_PREFILL_SIZE:-4096}
 bench_args=()
 while (( $# )); do
     case "$1" in
         --accuracy) accuracy=on; shift ;;
+        --tp2) tp2=on; shift ;;
         --vision) vision=on; shift ;;
         --quantization)
             if [[ ${2:-} != mxfp4 ]]; then
@@ -32,6 +35,16 @@ while (( $# )); do
     esac
 done
 
+parallel=(--tp-size 1 --dp-size 2 --load-balance-method round_robin)
+if [[ $tp2 == on ]]; then
+    [[ $vision == on ]] || { echo "--tp2 requires --vision" >&2; exit 2; }
+    parallel=(--tp-size 2 --dp-size 1)
+    bench_args+=(--tp2)
+fi
+if ! [[ $chunk =~ ^[1-9][0-9]*$ ]] || (( chunk % 128 || chunk > 16384 )); then
+    echo "CHUNKED_PREFILL_SIZE must be a multiple of 128 in [128,16384]" >&2
+    exit 2
+fi
 if [[ $vision == on && $accuracy == on ]]; then
     echo "--vision and --accuracy are separate modes" >&2
     exit 2
@@ -148,14 +161,14 @@ if [[ -n "${NUMAS:-}" ]]; then
 fi
 server=(python3 -m sglang.launch_server --model-path "$MODEL" --trust-remote-code
     --host 127.0.0.1 --port "$port" --device npu --attention-backend ascend
-    "${numa[@]}" --tp-size 1 --dp-size 2 --load-balance-method round_robin
+    "${numa[@]}" "${parallel[@]}"
     --dtype bfloat16 --mamba-ssm-dtype bfloat16 --context-length 135168
     --page-size 128 --hybrid-cache-checkpoints-level 2 --enable-cache-report
     --stream-interval 1 --incremental-streaming-output --watchdog-timeout 900
     --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode full
     --cuda-graph-bs-decode 1 2 4 8 12 16 24 32 48
     --mem-fraction-static 0.89 --max-running-requests 48 --max-mamba-cache-size "$mamba_slots"
-    --chunked-prefill-size 4096 --max-prefill-tokens 16384)
+    --chunked-prefill-size "$chunk" --max-prefill-tokens 16384)
 if [[ $quant == mxfp4 ]]; then
     server+=(--quantization mxfp4)
     if [[ $mtp == on ]]; then

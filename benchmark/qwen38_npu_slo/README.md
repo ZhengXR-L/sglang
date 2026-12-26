@@ -1,6 +1,6 @@
 # Qwen3.8-27B 在 Ascend 950 上的双卡吞吐测试
 
-在 CANN 9.2.0 B069 容器内运行。需要两张空闲 NPU、Python 3.12、aarch64、模型权重和当前 SGLang 仓库。服务采用两个独立副本（TP1、DP2），每个副本同时处理 Prefill 和 Decode。NEXTN 推测解码使用 3 步、top-k 1、4 个 draft tokens。默认自动识别权重量化配置，也可以对原始 BF16 权重在线量化。
+在 CANN 9.2.0 B069 容器内运行。需要两张空闲 NPU、Python 3.12、aarch64、模型权重和当前 SGLang 仓库。服务默认采用两个独立副本（TP1、DP2），每个副本同时处理 Prefill 和 Decode。NEXTN 推测解码使用 3 步、top-k 1、4 个 draft tokens。默认自动识别权重量化配置，也可以对原始 BF16 权重在线量化。
 
 ## 从 BF16 权重在线量化为 MXFP4
 
@@ -61,11 +61,23 @@ export OUT=/mnt/share/lzx/workspace/q38-fixed-$(date +%Y%m%d-%H%M%S)
 bash benchmark/qwen38_npu_slo/run.sh --quantization mxfp4 --vision --fixed 4
 ```
 
-- 每请求一张独立生成的 1024×1024 RGB JPEG（质量 85）和固定种子的随机字母文本，直接使用 Qwen 视觉占位符。客户端先用服务端实际计数校准文本量，再分别预热两个副本。可用 `--check-only` 只做校准和预热。
+- 每请求一张独立生成的 1024×1024 RGB JPEG（质量 85）和固定种子的随机字母文本，直接使用 Qwen 视觉占位符。客户端先用服务端实际计数校准文本量，再逐个预热所有副本。可用 `--check-only` 只做校准和预热。
 - 每条计时请求均须满足 `prompt_tokens=10240`（含图片和特殊标记）、`image_tokens` 为正且与校准一致、`completion_tokens=300`、`cached_tokens=0`。异常会中止。图片生成、JPEG 编码和组包在计时前完成，TTFT 从发送请求前到收到首 token，涵盖本机 HTTP 传输及服务端图像处理。
 - 双卡总并发从 1 倍增，再二分缩小边界。每轮同时发出 C 条请求，等待全部完成。每轮都要求请求平均 TTFT 严格小于 1000 ms，且平均 TPOT 严格小于 20 ms。搜索后用独立的连续三轮确认，失败且预算足够时降低并发重试。固定并发模式只运行三轮，验证同样的双阈值。
 - 默认 `--cap 96`、`--max-waves 10`。预算含搜索和确认，不含预热。若预算不足、性能不单调或达到上限，结果仅代表已确认的最大值。扩大预算或用 `--fixed` 补测边界。与纯文本的 `--grid`、`--accept`、`--lengths` 等选项分开使用。
 - 查看 `summary.csv` 的 `max_confirmed_c`、`worst_wave_ttft_ms`、`worst_wave_tpot_ms` 和三轮平均单卡吞吐。无通过点时输出 `NO_CONFIRMED_POINT` 并返回 1。逐轮结果在 `waves.csv`，各轮 JSON 保存请求级时延和图片 token 数。合成负载只用于性能测试。
+
+### 图文 TP2 + DP1
+
+加 `--vision --tp2`，两张卡共同运行一个副本。客户端仅预热该副本，请求不附带 DP 路由。总并发 C 表示同时向该副本提交 C 个请求。单卡吞吐仍按双卡总吞吐除以 2。检查 `summary.csv` 中的 `tp_size` 和 `dp_size`。默认仍为 TP1 + DP2。
+
+```bash
+export OUT=/mnt/share/lzx/workspace/q38-vision-tp2-$(date +%Y%m%d-%H%M%S)
+CHUNKED_PREFILL_SIZE=16384 bash benchmark/qwen38_npu_slo/run.sh \
+    --quantization mxfp4 --vision --tp2 --no-mtp --fixed 1
+```
+
+换新 OUT，移除 `--fixed 1` 即可搜索。移除 `--no-mtp` 可测试三步 MTP。分块大小通过 `CHUNKED_PREFILL_SIZE` 指定，默认 4096，旧的 sed 分块替换命令不再适用。
 
 ## 固定并发三轮验收
 

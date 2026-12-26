@@ -56,7 +56,8 @@ def validate(meta, length, size, cached, rank):
 
 
 class Case:
-    def __init__(self, url, length, out, *, mtp=True):
+    def __init__(self, url, length, out, *, mtp=True, replicas=2):
+        self.replicas = replicas
         self.mtp = mtp
         self.url = url.rstrip("/")
         self.length = length
@@ -92,7 +93,7 @@ class Case:
                 meta = json.load(response)["meta_info"]
             validate(meta, len(ids), size, cached, rank)
 
-        for rank in range(2):
+        for rank in range(self.replicas):
             if self.cached:
                 warm(self.prefix + [5200], rank, 1, 0)
                 suffix = tokens(self.length + 13, self.length - self.cached - 1)
@@ -158,7 +159,7 @@ class Case:
             key = (4 * concurrency + repeat - 1) * 128 + i
             marker = 6000 + key + (100000 if size != OUTPUT else 0)
             tail = tokens(self.length * 31 + key, self.length - self.cached - 1)
-            bodies.append(payload(self.prefix + [marker] + tail, i % 2, size, True))
+            bodies.append(payload(self.prefix + [marker] + tail, i % self.replicas, size, True))
 
         return bodies
 
@@ -168,7 +169,7 @@ class Case:
         print(f"Start input={self.length} C={concurrency} output={size} r={repeat}")
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             tasks = [
-                pool.submit(self.read, b, i % 2, size, gate)
+                pool.submit(self.read, b, i % self.replicas, size, gate)
                 for i, b in enumerate(bodies)
             ]
             rows = [task.result() for task in tasks]

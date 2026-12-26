@@ -37,6 +37,8 @@ class VisionCase(Case):
         text = " ".join(letters[:64]) + IMAGE + " ".join(letters[64:])
         body = json.loads(payload([], rank, size, stream))
         del body["input_ids"]
+        if self.replicas == 1:
+            del body["routed_dp_rank"]
         body.update(text=text, image_data=[jpeg(rng)])
         return json.dumps(body, separators=(",", ":")).encode()
 
@@ -57,17 +59,19 @@ class VisionCase(Case):
         self.words += INPUT - meta["prompt_tokens"]
         if self.words <= 64:
             raise ValueError("Image leaves too little room for the text prompt")
-        for rank in (0, 1):
+        for rank in range(self.replicas):
             with self.post(self.body(rank, -2 - rank, 16, False)) as response:
                 self.validate_response(json.load(response)["meta_info"], 16, rank)
         print(
-            f"Verified both replicas: input={INPUT} image_tokens={self.image_tokens} "
+            f"Verified DP={self.replicas}: input={INPUT} image_tokens={self.image_tokens} "
             f"other_tokens={INPUT - self.image_tokens} cached=0"
         )
 
     def bodies(self, concurrency, size, repeat):
         return [
-            self.body(i % 2, (concurrency * 10 + repeat) * 100 + i, size, True)
+            self.body(
+                i % self.replicas, (concurrency * 10 + repeat) * 100 + i, size, True
+            )
             for i in range(concurrency)
         ]
 
@@ -140,6 +144,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--url", default="http://127.0.0.1:39761")
+    parser.add_argument("--tp2", action="store_true", help="Use a single TP2 replica")
     parser.add_argument("--cap", type=int, default=96)
     parser.add_argument("--max-waves", type=int, default=10)
     parser.add_argument("--fixed", type=int, help="Only verify this total concurrency")
@@ -157,11 +162,14 @@ def main():
         return
     args.out.mkdir(parents=True, exist_ok=True)
     show_limits(args.url)
-    case = VisionCase(args.url, INPUT, args.out, mtp=not args.no_mtp)
+    replicas = 1 if args.tp2 else 2
+    case = VisionCase(args.url, INPUT, args.out, mtp=not args.no_mtp, replicas=replicas)
+    print(f"Vision benchmark: TP={2 // replicas} DP={replicas}")
     case.warmup()
     if args.check_only:
         return
     result = search(case, args.cap, args.max_waves, args.fixed)
+    result.update(tp_size=2 // replicas, dp_size=replicas)
     with (args.out / "summary.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(result))
         writer.writeheader()
