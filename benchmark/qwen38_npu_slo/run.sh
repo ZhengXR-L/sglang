@@ -3,13 +3,54 @@
 set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-: "${MODEL:?Set MODEL to the absolute path of Qwen3.8-27B-FP8}"
+: "${MODEL:?Set MODEL to the absolute path of the Qwen3.8-27B checkpoint}"
 : "${CARDS:?Set CARDS to two free physical NPU IDs, e.g. 6,7}"
 [[ -s "$MODEL/config.json" ]] || { echo "Missing $MODEL/config.json" >&2; exit 1; }
 [[ $CARDS =~ ^[0-9]+,[0-9]+$ ]] || exit 2
 IFS=, read -r left right <<< "$CARDS"
 [[ "$left" != "$right" ]] || exit 2
 port=${PORT:-39761}
+quant=auto
+mtp=on
+bench_args=()
+while (( $# )); do
+    case "$1" in
+        --quantization)
+            if [[ ${2:-} != mxfp4 ]]; then
+                echo "Expected --quantization mxfp4, or omit for checkpoint defaults" >&2
+                exit 2
+            fi
+            quant=mxfp4
+            shift 2
+            ;;
+        --no-mtp) mtp=off; bench_args+=("$1"); shift ;;
+        *) bench_args+=("$1"); shift ;;
+    esac
+done
+
+if [[ $quant == mxfp4 ]]; then
+    python3 - "$MODEL" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+model = Path(sys.argv[1])
+cfg = json.loads((model / "config.json").read_text())
+if (
+    (model / "quant_model_description.json").exists()
+    or (model / "hf_quant_config.json").exists()
+    or cfg.get("quantization_config")
+    or (cfg.get("text_config") or {}).get("quantization_config")
+):
+    sys.exit("Online MXFP4 requires the original unquantized Qwen3.8-27B weights")
+PY
+    unset SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8
+    mamba_slots=${MAMBA_CACHE_SIZE:-160}
+else
+    mamba_slots=${MAMBA_CACHE_SIZE:-256}
+fi
+[[ $mamba_slots =~ ^[1-9][0-9]*$ ]] || { echo "Invalid MAMBA_CACHE_SIZE" >&2; exit 2; }
+
 check_cards() {
     local info id idle failed=0
     if [[ ${SKIP_NPU_CHECK:-0} == 1 ]]; then
@@ -92,17 +133,19 @@ server=(python3 -m sglang.launch_server --model-path "$MODEL" --trust-remote-cod
     --stream-interval 1 --incremental-streaming-output --watchdog-timeout 900
     --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode full
     --cuda-graph-bs-decode 1 2 4 8 12 16 24 32 48
-    --mem-fraction-static 0.89 --max-running-requests 48 --max-mamba-cache-size 256
+    --mem-fraction-static 0.89 --max-running-requests 48 --max-mamba-cache-size "$mamba_slots"
     --chunked-prefill-size 4096 --max-prefill-tokens 16384)
-mtp=on
-for arg in "$@"; do
-    if [[ $arg == --no-mtp ]]; then mtp=off; fi
-done
+if [[ $quant == mxfp4 ]]; then
+    server+=(--quantization mxfp4)
+    if [[ $mtp == on ]]; then
+        server+=(--speculative-draft-model-quantization unquant)
+    fi
+fi
 if [[ $mtp == on ]]; then
     server+=(--speculative-algorithm NEXTN --speculative-num-steps 3
         --speculative-eagle-topk 1 --speculative-num-draft-tokens 4)
 fi
-echo "MTP=$mtp" | tee -a "$out/environment.log"
+echo "MTP=$mtp quantization=$quant MAMBA_CACHE_SIZE=$mamba_slots" | tee -a "$out/environment.log"
 printf 'CARDS=%s\n' "$CARDS" >> "$out/environment.log"
 printf '%q ' "${server[@]}" >> "$out/environment.log"
 check_cards
@@ -119,7 +162,7 @@ for ((i=0; i<400; i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then tail -60 "$out/server.log"; exit 1; fi
     if curl -fsS --max-time 3 "$url/model_info" > "$out/model.json" 2>/dev/null; then
         kill -0 "$pid"
-        python3 "$here/bench.py" "$@" --url "$url" --out "$out" 2>&1 | tee "$out/bench.log"
+        python3 "$here/bench.py" "${bench_args[@]}" --url "$url" --out "$out" 2>&1 | tee "$out/bench.log"
         exit 0
     fi
     sleep 3

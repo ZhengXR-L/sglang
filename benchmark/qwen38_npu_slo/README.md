@@ -1,8 +1,25 @@
-# Qwen3.8-27B-FP8 在 Ascend 950 上的双卡吞吐测试
+# Qwen3.8-27B 在 Ascend 950 上的双卡吞吐测试
 
-在 CANN 9.2.0 B069 容器内运行。需要两张空闲 NPU、Python 3.12、aarch64、FP8 模型权重和当前 SGLang 仓库。服务采用两个独立副本（TP1、DP2），每个副本同时处理 Prefill 和 Decode。NEXTN 推测解码使用 3 步、top-k 1、4 个 draft tokens。脚本使用权重自身的 FP8 配置。
+在 CANN 9.2.0 B069 容器内运行。需要两张空闲 NPU、Python 3.12、aarch64、模型权重和当前 SGLang 仓库。服务采用两个独立副本（TP1、DP2），每个副本同时处理 Prefill 和 Decode。NEXTN 推测解码使用 3 步、top-k 1、4 个 draft tokens。默认自动识别权重量化配置，也可以对原始 BF16 权重在线量化。
 
-## 在容器内运行
+## 从 BF16 权重在线量化为 MXFP4
+
+在支持双层 MXFP4 量化算子的 NPU 容器内，从仓库根目录运行。确认两张卡空闲，按实际环境修改路径。
+
+```bash
+export MODEL=/mnt/share/weight/Qwen3.8-27B
+export WHEELS=/mnt/share/lzx/workspace/qwen38-wheels
+export CARDS=6,7 PORT=39762
+export OUT=/mnt/share/lzx/workspace/qwen38-mxfp4-$(date +%Y%m%d-%H%M%S)
+export MAMBA_CACHE_SIZE=160  # 650E 的起测值，650 可先试 128
+bash benchmark/qwen38_npu_slo/run.sh --quantization mxfp4 --max-waves 10
+```
+
+主模型在加载时对支持的层做 W4A4 在线量化，原权重文件保持不变。开启 MTP 时自动添加 `--speculative-draft-model-quantization unquant`，让 Draft 使用 BF16。可追加 `--no-mtp` 关闭 MTP，或追加 `--lengths 65536 131072` 只测长序列。Mamba 槽位默认值为在线 MXFP4 160、自动识别模式 256。用 `MAMBA_CACHE_SIZE` 覆盖，旧的 sed 替换命令不再适用。
+
+请使用未量化权重。脚本会检查常见量化配置文件。查看 `environment.log` 的实际启动参数及 `server.log` 的权重加载、未量化回退和 KV 容量。吞吐测试不验证模型精度。
+
+## 在容器内运行预量化权重
 
 在 SGLang 仓库根目录执行。将离线依赖包放在容器可读目录，按实际情况修改路径、卡号和网卡。选择同一 NUMA 节点的两张空闲卡。
 
