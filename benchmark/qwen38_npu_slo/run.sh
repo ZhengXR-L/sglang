@@ -168,6 +168,7 @@ if [[ $accuracy == on ]]; then
 else
     client=(python3 "$here/bench.py")
     if [[ $mtp == off ]]; then bench_args+=(--no-mtp); fi
+    "${client[@]}" "${bench_args[@]}" --out "$out" --validate-only
     log=bench
 fi
 client+=("${bench_args[@]}" --url "$url" --out "$out")

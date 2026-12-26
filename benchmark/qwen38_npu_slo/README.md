@@ -48,6 +48,24 @@ bash benchmark/qwen38_npu_slo/run.sh
 
 如果出现 `Cannot confirm NPU ... is idle`，请检查打印的进程表。卡被占用时换两张空闲卡，卡不可见时检查容器的设备映射。仅当驱动输出格式不兼容且已人工确认两张卡都可见、空闲时，才使用 `SKIP_NPU_CHECK=1 bash benchmark/qwen38_npu_slo/run.sh`。若上次运行已创建输出目录，重新设置 `OUT`。
 
+## 固定并发三轮验收
+
+使用 `--accept 输入长度 双卡总并发 单卡吞吐基线`，每个输入长度指定一次。基线单位为 tokens/s/卡，支持小数。沿用上方的 MODEL、CARDS 和依赖配置，每次运行设置新 OUT。以下为 650 上的 MXFP4 命令示例，400 和 180 仅演示写法，请替换为约定的验收基线。
+
+```bash
+export OUT=/mnt/share/lzx/workspace/q38-accept-$(date +%Y%m%d-%H%M%S)
+export MAMBA_CACHE_SIZE=128
+bash benchmark/qwen38_npu_slo/run.sh --quantization mxfp4 \
+    --accept 65536 16 400 \
+    --accept 131072 8 180
+```
+
+- 只测指定场景。每个场景先清缓存并验证两个副本，再以指定并发连续执行三轮，每轮每请求输出 2048 tokens。预热不计入轮次。每轮同时发出 C 条请求，等待整批完成。无需 512 短测或并发搜索。
+- 每一轮都要求 **Mean TPOT < 20 ms 且单卡输出吞吐 > 该场景基线**。以原始值严格比较，等于阈值也失败。P95 和三轮平均值仅供观察。
+- 性能未达标时继续跑完三轮和后续场景。全部通过返回 0，任意场景不达标返回 1。请求异常或长度、缓存等数据校验失败会中止，此时不得将不完整结果作为验收通过。
+- `acceptance.csv` 每轮一行，`tpot_ok` 和 `throughput_ok` 标明两项判定。`summary.csv` 每场景一行，包含 `status`、失败轮次 `failed_rounds`、最慢轮 `worst_wave_tpot_ms`、最低吞吐 `min_per_card_tok_s` 和三轮均值。各轮请求级 JSON 保留。
+- 兼容 `--no-mtp`。不要与 `--lengths`、`--grid`、`--cap`、`--pilot`、`--confirm`、`--max-waves`、`--check-only` 或 `--accuracy` 混用。省略 `--accept` 保持原搜索流程。
+
 ## 选择测试范围
 
 以下命令任选一条，每次运行使用新的 OUT。默认搜索上限为双卡总并发 96，每个副本最多 48 个运行中请求。Decode Graph 捕获 1、2、4、8、12、16、24、32、48。

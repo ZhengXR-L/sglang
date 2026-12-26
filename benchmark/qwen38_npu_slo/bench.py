@@ -331,32 +331,103 @@ def show_limits(url):
     print("Server limits:", {k: info[k] for k in fields if k in info})
 
 
+def acceptance_plan(parser, args):
+    if args.check_only or any(
+        getattr(args, k) is not None
+        for k in ("grid", "lengths", "confirm", "max_waves", "pilot", "cap")
+    ):
+        parser.error("--accept cannot be combined with search options or --check-only")
+    plan = {}
+    for raw_length, raw_c, raw_base in args.accept:
+        try:
+            length, c, baseline = int(raw_length), int(raw_c), float(raw_base)
+        except ValueError:
+            parser.error("--accept expects INPUT_TOKENS CONCURRENCY BASELINE")
+        if length not in START or length in plan:
+            parser.error(f"Choose a unique input length from {list(START)}")
+        if not 1 <= c <= 96 or not math.isfinite(baseline) or baseline <= 0:
+            parser.error("Require concurrency 1..96 and a finite positive baseline")
+        plan[length] = (c, baseline)
+    return plan
+
+
+def accept(case, concurrency, baseline):
+    rows = []
+    with (case.out / "acceptance.csv").open("a", newline="") as f:
+        for repeat in range(1, 4):
+            row = case.wave(concurrency, OUTPUT, repeat)
+            tpot_ok = row["tpot_ms"] < LIMIT
+            throughput_ok = row["per_card_tok_s"] > baseline
+            verdict = dict(
+                **row,
+                tpot_limit_ms=LIMIT,
+                baseline_per_card_tok_s=baseline,
+                tpot_ok=tpot_ok,
+                throughput_ok=throughput_ok,
+                status="PASS" if tpot_ok and throughput_ok else "FAIL",
+            )
+            if repeat == 1:
+                writer = csv.DictWriter(f, fieldnames=list(verdict))
+                if f.tell() == 0:
+                    writer.writeheader()
+            writer.writerow(verdict)
+            f.flush()
+            rows.append(verdict)
+            print("ACCEPT", json.dumps(verdict))
+
+    failed = [str(r["repeat"]) for r in rows if r["status"] == "FAIL"]
+    return dict(
+        input=case.length,
+        output=OUTPUT,
+        concurrency=concurrency,
+        status="FAIL" if failed else "PASS",
+        failed_rounds=" ".join(failed),
+        repeats=len(rows),
+        hit_pct=rows[0]["hit_pct"],
+        tpot_limit_ms=LIMIT,
+        baseline_per_card_tok_s=baseline,
+        worst_wave_tpot_ms=max(r["tpot_ms"] for r in rows),
+        min_per_card_tok_s=min(r["per_card_tok_s"] for r in rows),
+        tpot_ms=statistics.mean(r["tpot_ms"] for r in rows),
+        per_card_tok_s=statistics.mean(r["per_card_tok_s"] for r in rows),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--no-mtp", action="store_true", help="Benchmark a server without MTP"
     )
+    parser.add_argument(
+        "--accept",
+        action="append",
+        nargs=3,
+        metavar=("INPUT_TOKENS", "CONCURRENCY", "BASELINE"),
+        help="Run three fixed waves above BASELINE tokens/s/card. Repeat per length.",
+    )
+    parser.add_argument("--validate-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--url", default="http://127.0.0.1:39761")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument(
-        "--lengths", nargs="+", type=int, choices=START, default=list(START)
-    )
-    parser.add_argument("--cap", type=int, default=96)
+    parser.add_argument("--lengths", nargs="+", type=int, choices=START)
+    parser.add_argument("--cap", type=int)
     parser.add_argument(
         "--max-waves",
         type=int,
-        default=10,
         help="Maximum timed waves per input length, including pilots and repeats (default: 10)",
     )
-    parser.add_argument("--pilot", type=int, default=512)
+    parser.add_argument("--pilot", type=int)
     parser.add_argument("--grid", nargs="+", type=int)
     parser.add_argument(
         "--check-only",
         action="store_true",
         help="Verify prompt/cache handling on both replicas without timing waves",
     )
-    parser.add_argument("--confirm", type=int, choices=[2, 3, 4], default=2)
+    parser.add_argument("--confirm", type=int, choices=[2, 3, 4])
     args = parser.parse_args()
+    plan = acceptance_plan(parser, args) if args.accept else {}
+    for key, default in dict(cap=96, pilot=512, max_waves=10, confirm=2).items():
+        if getattr(args, key) is None:
+            setattr(args, key, default)
     if args.max_waves < args.confirm:
         parser.error("--max-waves must be at least --confirm")
     if args.grid and len(set(args.grid)) + args.confirm - 1 > args.max_waves:
@@ -367,10 +438,12 @@ def main():
         parser.error("Require 1 <= cap <= 96 and 2 <= pilot <= 2048")
     if any(not 1 <= c <= args.cap for c in args.grid or []):
         parser.error("Grid points must be in [1, cap]")
+    if args.validate_only:
+        return
     args.out.mkdir(parents=True, exist_ok=True)
     show_limits(args.url)
     results = []
-    for length in dict.fromkeys(args.lengths):
+    for length in dict.fromkeys(plan or args.lengths or START):
         case = Case(args.url, length, args.out, mtp=not args.no_mtp)
         print(
             f"Checking input={length} cached={case.cached} required_total={length + OUTPUT}"
@@ -378,13 +451,15 @@ def main():
         case.warmup()
         if args.check_only:
             continue
-        results.append(search(case, args))
+        results.append(accept(case, *plan[length]) if plan else search(case, args))
         print("RESULT", json.dumps(results[-1]))
         fields = list(dict.fromkeys(key for row in results for key in row))
         with (args.out / "summary.csv").open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
             writer.writerows(results)
+    if plan and any(r["status"] != "PASS" for r in results):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
