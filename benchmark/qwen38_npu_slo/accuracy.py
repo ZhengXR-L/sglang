@@ -5,6 +5,7 @@ import csv
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.request import urlopen
 
 DATASETS = ("gpqa", "aime26", "mmmu_pro")
 
@@ -14,6 +15,20 @@ def positive(value):
     if number < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
     return number
+
+
+def check_server(url):
+    base = url.rstrip("/").removesuffix("/v1")
+    with urlopen(f"{base}/server_info", timeout=30) as response:
+        info = json.load(response)
+    # SGLang resolves the NEXTN alias to EAGLE at startup.
+    if (
+        info.get("quantization") != "mxfp4"
+        or info.get("speculative_algorithm") not in ("NEXTN", "EAGLE")
+        or info.get("speculative_num_steps") != 3
+        or info.get("speculative_draft_model_quantization") not in (None, "unquant")
+    ):
+        raise SystemExit("Expected MXFP4 with three-step unquantized MTP")
 
 
 def main():
@@ -38,6 +53,7 @@ def main():
     if args.preflight:
         return
 
+    check_server(args.url)
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / "accuracy.csv").open("x", newline="") as stream:
         writer = None

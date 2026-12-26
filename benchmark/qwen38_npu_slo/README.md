@@ -66,7 +66,9 @@ OUT=/data/q38-grid bash benchmark/qwen38_npu_slo/run.sh --lengths 2048 4096 --gr
 python3 benchmark/qwen38_npu_slo/bench.py --url http://127.0.0.1:39761 --out /data/q38-client
 ```
 
-## 精度评测
+## 精度评测（仅 MXFP4 + 三步 MTP）
+
+使用原始 BF16 图文权重。传入 `--accuracy` 自动启用在线 MXFP4 和三步 MTP，Draft 保留 BF16。客户端评测前检查 `/server_info`，配置不匹配时退出。
 
 复用仓库 [run_sgl_eval](../../python/sglang/test/sgl_eval_utils.py) 的加载、提示词、响应解析及判分流程。依赖版本与 [python/pyproject.toml](../../python/pyproject.toml) 一致。使用完整的 Qwen 图文权重和处理器文件。先按上文设置 MODEL、CARDS、WHEELS、MAMBA_CACHE_SIZE 和 PORT。
 
@@ -83,20 +85,19 @@ python3 -m venv --system-site-packages /tmp/q38-eval
 source /tmp/q38-eval/bin/activate
 python3 -m pip install 'sgl-eval==0.1.3'
 export OUT=/mnt/share/lzx/workspace/q38-smoke-$(date +%Y%m%d-%H%M%S)
-bash benchmark/qwen38_npu_slo/run.sh --accuracy --quantization mxfp4 --limit 1
+bash benchmark/qwen38_npu_slo/run.sh --accuracy --limit 1
 # 重新设置输出目录后全量评测
 export OUT=/mnt/share/lzx/workspace/q38-accuracy-$(date +%Y%m%d-%H%M%S)
-bash benchmark/qwen38_npu_slo/run.sh --accuracy --quantization mxfp4
+bash benchmark/qwen38_npu_slo/run.sh --accuracy
 ```
 
 离线容器可在相同架构和 Python 版本的联网环境用 `python3 -m pip download 'sgl-eval==0.1.3' -d /data/eval-wheels` 准备依赖，离线用 `python3 -m pip install --no-index --find-links /data/eval-wheels 'sgl-eval==0.1.3'`。提前在授权环境用同版本加载数据，保留 GPQA 的 `~/.cache/sgl_eval/gpqa/` 整个目录（含校验标记）和对应的 Hugging Face datasets、hub 数据缓存。按数据许可在目标机相同目录恢复，勿复制登录令牌。设 `HF_HUB_OFFLINE=1` 后先做每集一题的检查。服务端始终离线，评测客户端沿用外部离线设置。
 
 - 默认按表中顺序全量评测，单次生成，温度 0，开启思考，服务使用 qwen3 推理解析器。可追加 `--datasets gpqa aime26` 选择子集，`--threads 4` 控制并行数，`--max-tokens 32768` 控制单题输出上限，`--limit 2` 限制每集题数。小样本只用于检查流程。精度模式不使用吞吐搜索参数。
-- 去掉 `--quantization mxfp4` 可使用相同 BF16 原始模型做基线。比较时保持数据、并行度、输出上限、MTP 和 Mamba 配置一致。可追加 `--no-mtp` 关闭 MTP。
 - 每个数据集结束后更新 `$OUT/accuracy.csv`。accuracy、invalid_rate、truncated_rate 取值 0～1，分别为得分、答案无法提取比例和达到输出上限的比例。检查实际题数和截断率，必要时增加输出上限重测。每个数据集有独立的 metrics.json 和预测明细。请求错误或评测中断会返回非零退出码，保留已完成的数据。没有设置模型达标阈值。
 - 复用已启动的图文服务时，在仓库根目录执行 `PYTHONPATH="$PWD/python:$PYTHONPATH" python3 benchmark/qwen38_npu_slo/accuracy.py --url http://127.0.0.1:39762 --model Qwen3.8-27B --out /tmp/q38-results --datasets mmmu_pro`，模型名须与服务一致。
 
-## 关闭 MTP 做对照
+## 吞吐测试专用：关闭 MTP 做对照
 
 保留相同的环境变量，换一个新输出目录。默认开启三步 MTP。`--no-mtp` 同时关闭服务端推测解码和客户端对 MTP 数据的要求。单独运行 `bench.py` 测无 MTP 服务时也要传此参数。关闭后接受长度在 JSON 中为 `null`，在 CSV 中留空。
 

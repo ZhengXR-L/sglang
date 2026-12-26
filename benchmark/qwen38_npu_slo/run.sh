@@ -30,6 +30,14 @@ while (( $# )); do
     esac
 done
 
+if [[ $accuracy == on ]]; then
+    if [[ $mtp != on ]]; then
+        echo "Accuracy requires MXFP4 with three-step MTP; remove --no-mtp" >&2
+        exit 2
+    fi
+    quant=mxfp4
+fi
+
 if [[ $quant == mxfp4 ]]; then
     python3 - "$MODEL" <<'PY'
 import json
