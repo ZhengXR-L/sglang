@@ -12,9 +12,11 @@ IFS=, read -r left right <<< "$CARDS"
 port=${PORT:-39761}
 quant=auto
 mtp=on
+accuracy=off
 bench_args=()
 while (( $# )); do
     case "$1" in
+        --accuracy) accuracy=on; shift ;;
         --quantization)
             if [[ ${2:-} != mxfp4 ]]; then
                 echo "Expected --quantization mxfp4, or omit for checkpoint defaults" >&2
@@ -23,7 +25,7 @@ while (( $# )); do
             quant=mxfp4
             shift 2
             ;;
-        --no-mtp) mtp=off; bench_args+=("$1"); shift ;;
+        --no-mtp) mtp=off; shift ;;
         *) bench_args+=("$1"); shift ;;
     esac
 done
@@ -90,6 +92,7 @@ for env_file in /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env
     fi
 done
 unset ASCEND_LAUNCH_BLOCKING
+eval_offline=${HF_HUB_OFFLINE:-0}
 export PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1
 export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
 if [[ -n "${WHEELS:-}" ]]; then
@@ -145,6 +148,20 @@ if [[ $mtp == on ]]; then
     server+=(--speculative-algorithm NEXTN --speculative-num-steps 3
         --speculative-eagle-topk 1 --speculative-num-draft-tokens 4)
 fi
+url=http://127.0.0.1:$port
+if [[ $accuracy == on ]]; then
+    server+=(--reasoning-parser qwen3 --served-model-name Qwen3.8-27B)
+    client=(env HF_HUB_OFFLINE="$eval_offline" python3 "$here/accuracy.py")
+    "${client[@]}" "${bench_args[@]}" --out "$out" --preflight
+    log=accuracy
+else
+    client=(python3 "$here/bench.py")
+    if [[ $mtp == off ]]; then bench_args+=(--no-mtp); fi
+    log=bench
+fi
+client+=("${bench_args[@]}" --url "$url" --out "$out")
+printf '%q ' "${client[@]}" >> "$out/environment.log"
+echo >> "$out/environment.log"
 echo "MTP=$mtp quantization=$quant MAMBA_CACHE_SIZE=$mamba_slots" | tee -a "$out/environment.log"
 printf 'CARDS=%s\n' "$CARDS" >> "$out/environment.log"
 printf '%q ' "${server[@]}" >> "$out/environment.log"
@@ -157,12 +174,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-url=http://127.0.0.1:$port
 for ((i=0; i<400; i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then tail -60 "$out/server.log"; exit 1; fi
     if curl -fsS --max-time 3 "$url/model_info" > "$out/model.json" 2>/dev/null; then
         kill -0 "$pid"
-        python3 "$here/bench.py" "${bench_args[@]}" --url "$url" --out "$out" 2>&1 | tee "$out/bench.log"
+        "${client[@]}" 2>&1 | tee "$out/$log.log"
         exit 0
     fi
     sleep 3
