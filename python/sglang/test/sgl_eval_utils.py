@@ -144,7 +144,7 @@ def run_sgl_eval(args, *, prompt_yaml: Path | None = None):
             **(default_gen.chat_template_kwargs or {}),
             **chat_kwargs,
         }
-    for key in ("top_k", "presence_penalty"):
+    for key in ("top_k", "presence_penalty", "repetition_penalty"):
         value = getattr(args, key, None)
         if value is not None:
             overrides.setdefault("extra_body", {})[key] = value
@@ -176,7 +176,7 @@ def run_sgl_eval(args, *, prompt_yaml: Path | None = None):
             num_examples=getattr(args, "num_examples", None),
             num_threads=getattr(args, "num_threads", None) or spec.default_num_threads,
             predictions_writer=writer,
-            load_examples=None,
+            load_examples=getattr(args, "load_examples", None),
             **prompt_kwargs,
         )
     finally:
